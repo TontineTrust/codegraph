@@ -36,7 +36,7 @@ import {
 } from '../sync/worktree';
 import type { PendingFile } from '../sync';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind, Language } from '../types';
-import { isTestFile, isTestPath, normalizeNameToken, splitAtCjkSwitches, isQueryNameToken } from '../search/query-utils';
+import { isTestFile, isTestPath, normalizeNameToken } from '../search/query-utils';
 import { groupDefinitions, isQualifiedSymbol, lastQualifierPart, matchesSymbol, qualifiedSymbolMatches } from '../graph/symbol-lookup';
 import { goPackageReaderFor } from '../graph/go-package';
 import {
@@ -63,6 +63,7 @@ import { isCopybookInclude, MAX_COPYBOOK_INCLUDES, type NamedCopybook } from '..
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
 import {
   findAllSymbols,
+  flowTokens,
   resolveNamedSymbolFlow,
   type FlowStep,
 } from '../graph/named-symbol-flow';
@@ -1217,21 +1218,11 @@ export function elidedBodyNote(filePath: string, name: string, from: number, to:
 }
 
 /**
- * The symbol-shaped tokens of an explore query, the way its named-symbol
- * seeding reads them: split on spaces, commas and brackets, a source-file
- * extension dropped (`Program.cs` names `Program`), cut where Han, kana or
- * Hangul meets another script (`NavMeshAgent类型`), plain or qualified names
- * in any script of at least 3 characters, or 2 in Han, kana or Hangul
- * (`入口`, `로그인`), deduped, at most 16.
+ * Share the flow tokenizer so named-symbol seeding and missing-name diagnostics
+ * understand the same file extensions, qualified names, and Haskell operators.
  */
-export function exploreQueryTokens(query: string): string[] {
-  const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
-  return [...new Set(
-    query.split(/[\s,()[\]]+/)
-      .map((t) => t.replace(FILE_EXT, '').trim())
-      .flatMap(splitAtCjkSwitches)
-      .filter(isQueryNameToken)
-  )].slice(0, 16);
+export function exploreQueryTokens(query: string, cg?: CodeGraph): string[] {
+  return flowTokens(query, cg);
 }
 
 /**
@@ -5043,7 +5034,7 @@ export class ToolHandler {
           : '\nNo shared-word symbol candidates found; retry codegraph_explore with literal symbol/file names or code terms.';
         // Names written like code that the index has never seen may live in
         // files it does not index (#2462): say which, and where to look.
-        const named = exploreQueryTokens(matchQuery).filter(isIdentifierShapedToken);
+        const named = exploreQueryTokens(matchQuery, cg).filter(isIdentifierShapedToken);
         let unseen: string[] = [];
         try { unseen = named.length > 0 ? cg.getUnseenNames(named) : []; } catch { /* never fail an explore call */ }
         if (unseen.length > 0) explanation += `\n\n${notInIndexNote(unseen, false)}`;
@@ -5160,10 +5151,13 @@ export class ToolHandler {
       // below applies unchanged, so bare English words still can't seed a
       // same-named local. Callables keep priority via the body-size sort.
       const SEEDABLE = new Set([...CALLABLE, 'variable', 'constant']);
-      const isTestPath = (p: string) => /(^|\/)(tests?|specs?|__tests__|testdata|mocks?|fixtures?)\//i.test(p) || /\.(test|spec)\.[a-z]+$/i.test(p);
+      const isTestPath = (p: string) =>
+        /(^|\/)(tests?|specs?|__tests__|testdata|mocks?|fixtures?)\//i.test(p) ||
+        /\.(test|spec)\.[a-z]+$/i.test(p) ||
+        (/\.hs$/i.test(p) && isTestFile(p));
       const bodyLines = (n: Node) => Math.max(0, (n.endLine ?? n.startLine) - n.startLine);
       const callerCount = (n: Node) => { try { return cg.getCallers(n.id).length; } catch { return 0; } };
-      const tokens = exploreQueryTokens(matchQuery);
+      const tokens = exploreQueryTokens(matchQuery, cg);
       // PascalCase tokens in the query are type/file disambiguators — when the
       // agent writes "DataRequest task validate", the `task`/`validate` it wants
       // are DataRequest's, NOT the same-named overloads in Validation.swift /
@@ -5226,9 +5220,10 @@ export class ToolHandler {
         // 50+-overload name (tokio `poll`) ranks the wanted def (`Harness::poll`)
         // below the FTS cut, so findAllSymbols would never see it and the
         // type-token bias below couldn't pick the harness.rs one. (Same fix as
-        // codegraph_node's findSymbolMatches.) Qualified tokens keep findAllSymbols.
+        // codegraph_node's findSymbolMatches.) Qualified and dollar-only names need canonical lookup.
         const isQual = /[.\/]|::/.test(t);
-        const raw = isQual ? this.findAllSymbols(cg, t).nodes : cg.getNodesByName(t);
+        const needsCanonicalLookup = isQual || /^\$+$/.test(t);
+        const raw = needsCanonicalLookup ? this.findAllSymbols(cg, t).nodes : cg.getNodesByName(t);
         // A query that NAMES a declared type is a question ABOUT that type, and
         // must still reach its declaration file at full weight — so record the
         // files those declarations live in and exempt them from the
@@ -5257,7 +5252,7 @@ export class ToolHandler {
         // token at a hump boundary or as a prefix.
         // Exact-empty + camel-shaped only (bare words keep the NL-stopword
         // guard below), shortest-first, capped so a hot infix can't flood.
-        if (cands.length === 0 && !isQual && /[a-z][A-Z]/.test(t)) {
+        if (cands.length === 0 && !needsCanonicalLookup && /[a-z][A-Z]/.test(t)) {
           const lcToken = t.toLowerCase();
           cands = cg
             .getNodesByNameSubstring(t, {
