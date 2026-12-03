@@ -363,7 +363,10 @@ function parseModuleExports(node: SyntaxNode, source: string): HaskellModuleExpo
       result.allChildren.add(name);
       continue;
     }
-    const names = new Map<string, Set<HaskellNamespace>>();
+    // A parent may appear in several export entries (`T(A), T(B)`). Each
+    // entry contributes to the exported set; replacing the earlier children
+    // silently hides valid constructors/selectors from import resolution.
+    const names = result.children.get(name) ?? new Map<string, Set<HaskellNamespace>>();
     for (const child of groupedChildExports(children, source)) {
       const namespaces = names.get(child.name) ?? new Set<HaskellNamespace>();
       for (const namespace of child.namespaces) namespaces.add(namespace);
@@ -608,11 +611,19 @@ function lexicalRangeDecorators(node: SyntaxNode): string[] {
       // A do-let declaration scopes over its own RHS and later statements,
       // including its enclosing recursive group when present. An mdo keeps
       // every declaration recursive across the whole block.
-      const start = ancestor.type === 'do' && bindingStatement && !isRecursiveDo(ancestor)
+      const startsAtStatement = bindingStatement && (
+        ancestor.type === 'match'
+        || (ancestor.type === 'do' && !isRecursiveDo(ancestor))
+      );
+      // A where group belongs to its owner's matches/RHS, never its LHS view
+      // patterns. Include value bindings as owners even when they do not get
+      // graph nodes of their own; their helpers must not escape into a let body.
+      const ownerMatch = ['function', 'bind', 'alternative'].includes(ancestor.type)
+        ? getChildByField(ancestor, 'match')
+        : null;
+      const start = startsAtStatement && bindingStatement
         ? bindingStatement.startPosition
-        : ancestor.type === 'alternative' || ancestor.type === 'function' || ancestor.type === 'bind'
-          ? (getChildByField(ancestor, 'match')?.startPosition ?? ancestor.startPosition)
-          : ancestor.startPosition;
+        : ownerMatch?.startPosition ?? ancestor.startPosition;
       return [range(start, ancestor.endPosition)];
     }
     ancestor = ancestor.parent;

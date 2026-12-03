@@ -4,6 +4,7 @@
  * Defines the tools exposed by the CodeGraph MCP server.
  */
 
+import { readSourceTextSync } from '../file-limits';
 import type CodeGraph from '../index';
 import type { QueryPool } from './query-pool';
 import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
@@ -47,7 +48,6 @@ import {
 } from '../search/query-paths';
 import {
   existsSync,
-  readFileSync,
   realpathSync,
   statSync,
 } from 'fs';
@@ -6448,7 +6448,7 @@ export class ToolHandler {
 
       let fileContent: string;
       try {
-        fileContent = readFileSync(absPath, 'utf-8');
+        fileContent = readSourceTextSync(absPath);
       } catch {
         diag?.recordSkip(filePath, 'unreadable');
         continue;
@@ -8591,7 +8591,7 @@ export class ToolHandler {
       try {
         const abs = validatePathWithinRoot(projectRoot, filePath);
         if (abs && existsSync(abs)) {
-          const content = readFileSync(abs, 'utf-8');
+          const content = readSourceTextSync(abs);
           if (!this.isFileStaleOnDisk(cg, filePath, content)) entry = { content, lines: content.split(/\r?\n/) };
         }
       } catch {
@@ -8957,7 +8957,7 @@ export class ToolHandler {
     const abs = validatePathWithinRoot(cg.getProjectRoot(), filePath);
     let content: string | null = null;
     if (abs) {
-      try { content = readFileSync(abs, 'utf-8'); } catch { content = null; }
+      try { content = readSourceTextSync(abs); } catch { content = null; }
     }
     if (content === null) {
       const out = [`**${filePath}**${testLabel} — could not read from disk (it may have moved since indexing). ${depSummary}`, ''];
@@ -9069,7 +9069,7 @@ export class ToolHandler {
       try {
         const absPath = validatePathWithinRoot(cg.getProjectRoot(), node.filePath);
         if (absPath && existsSync(absPath) && !isConfigLeafNode(node)) {
-          const content = readFileSync(absPath, 'utf-8');
+          const content = readSourceTextSync(absPath);
           const body = content.replace(/\n+$/, '');
           if (
             body.length <= ToolHandler.STALE_WHOLE_FILE_MAX_CHARS &&

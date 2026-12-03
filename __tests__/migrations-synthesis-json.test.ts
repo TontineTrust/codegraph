@@ -110,7 +110,7 @@ describe('synthesis metadata JSON boundaries and migration', () => {
     insertRaw('still malformed', 2);
   });
 
-  it.each([10, 11, 12, 13, 14, 15, 16])('adds Haskell fingerprints to an upstream v%s index without losing rows', version => {
+  it.each([10, 11, 12, 13, 14, 15, 16, 17])('adds Haskell fingerprints to an upstream v%s index without losing rows', version => {
     const raw = connection.getDb();
     raw.exec(`ALTER TABLE files DROP COLUMN haskell_topology_hash;
       DELETE FROM schema_versions WHERE version >= 10;`);
@@ -127,6 +127,20 @@ describe('synthesis metadata JSON boundaries and migration', () => {
     expect(queries.getOutgoingEdges('a')).toHaveLength(1);
     expect(connection.getDb().prepare('SELECT COUNT(*) AS count FROM synthesis_inputs').get())
       .toEqual({ count: 0 });
+  });
+
+  it('opens a fork v17 index with its fingerprints and the upstream object member tables', () => {
+    const raw = connection.getDb();
+    raw.exec(`DROP TABLE object_members_fts;
+      DROP TABLE object_members;
+      DELETE FROM schema_versions WHERE version >= 17;
+      INSERT INTO schema_versions(version, applied_at, description) VALUES (17, 0, 'fork fixture');
+      INSERT INTO files(path, content_hash, language, size, modified_at, indexed_at, haskell_topology_hash)
+        VALUES ('Main.hs', 'content', 'haskell', 1, 0, 0, 'kept')`);
+    runMigrations(raw, 17);
+    expect(raw.prepare("SELECT haskell_topology_hash FROM files WHERE path = 'Main.hs'").get())
+      .toEqual({ haskell_topology_hash: 'kept' });
+    expect(raw.prepare('SELECT count(*) AS n FROM object_members_fts').get()).toEqual({ n: 0 });
   });
 
   it('upgrades a Haskell v12 index with upstream import and path retries without losing fingerprints', () => {

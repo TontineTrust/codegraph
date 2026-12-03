@@ -1524,10 +1524,12 @@ describe('Haskell resolution round 2', () => {
         '(<+>) left _ = left',
       ].join('\n'),
       'Facade.hs': [
-        '{-# LANGUAGE TypeOperators #-}',
-        'module Facade (O.foo, O.T, (O.<+>)) where',
+        '{-# LANGUAGE TypeOperators, PatternSynonyms #-}',
+        'module Facade (O.foo, O.T, pattern O.T, (O.<+>)) where',
         'import qualified Origin as O',
       ].join('\n'),
+      'TypeFacade.hs': 'module TypeFacade (O.T) where\nimport qualified Origin as O',
+      'TypeConsumer.hs': 'module TypeConsumer where\nimport TypeFacade\nnotAConstructor = T',
       'GroupedFacade.hs': [
         'module GroupedFacade (O.T(..)) where',
         'import qualified Origin as O',
@@ -1537,7 +1539,7 @@ describe('Haskell resolution round 2', () => {
         'import Facade',
         'runFoo = foo',
         'runOperator = 1 <+> 2',
-        'notAConstructor = T',
+        'explicitConstructor = T',
       ].join('\n'),
       'GroupedConsumer.hs': [
         'module GroupedConsumer where',
@@ -1555,23 +1557,25 @@ describe('Haskell resolution round 2', () => {
       expect(outgoingTargets(graph, 'runOperator', 'Consumer.hs'))
         .toContainEqual(expect.objectContaining({ target: expect.objectContaining({ id: originOperator.id }) }));
       expect(constructor).toBeDefined();
-      // A bare uppercase facade item exports the type alone; the grouped
-      // form explicitly includes the same-named constructor.
-      expect(outgoingTargets(graph, 'notAConstructor', 'Consumer.hs'))
+      // Type and constructor are distinct exports. `pattern O.T` adds the
+      // constructor explicitly; the bare `O.T` exports only the type.
+      expect(outgoingTargets(graph, 'explicitConstructor', 'Consumer.hs'))
+        .toContainEqual(expect.objectContaining({ edge: expect.objectContaining({ kind: 'references' }), target: expect.objectContaining({ id: constructor!.id }) }));
+      expect(outgoingTargets(graph, 'notAConstructor', 'TypeConsumer.hs'))
         .not.toContainEqual(expect.objectContaining({ target: expect.objectContaining({ id: constructor!.id }) }));
       expect(outgoingTargets(graph, 'runGrouped', 'GroupedConsumer.hs'))
         .toContainEqual(expect.objectContaining({ target: expect.objectContaining({ id: constructor!.id }) }));
 
     const routes = extractReExports([
-      '{-# LANGUAGE TypeOperators #-}',
-      'module Facade (O.foo, O.T, (O.<+>)) where',
+      '{-# LANGUAGE TypeOperators, PatternSynonyms #-}',
+      'module Facade (O.foo, O.T, pattern O.T, (O.<+>)) where',
       'import qualified Origin as O',
     ].join('\n'), 'haskell');
     expect(routes).toContainEqual(expect.objectContaining({
       kind: 'wildcard',
       source: 'Origin',
       includedNames: ['foo', 'T', '<+>'],
-      haskellTypeOnlyNames: ['T'],
+      // Separate type and pattern exports union both namespaces for T.
       haskellValueOnlyNames: ['foo', '<+>'],
       haskellClearParent: true,
     }));

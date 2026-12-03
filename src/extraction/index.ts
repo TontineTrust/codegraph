@@ -3730,9 +3730,9 @@ export class ExtractionOrchestrator {
     // Bulk inserts run in bounded sub-transactions with a yield between, so a
     // giant generated file (tens of thousands of symbols) can't block the
     // event loop — and the #850 watchdog heartbeat — for the whole store.
-    // That chunked path is not one atomic transaction (each insert call has
-    // its own), and the files-table record still lands last, so a
-    // partially-stored file has no record and re-indexes.
+    // The file spans several transactions. A durable incomplete file record
+    // below forces recovery, including when the source disappears before the
+    // next sync; the normal file record replaces it only after all chunks land.
     const STORE_CHUNK = 2000;
     const contentHash = hashContent(content);
 
@@ -3821,9 +3821,9 @@ export class ExtractionOrchestrator {
       validRefs.length <= STORE_CHUNK;
     if (fitsOneChunk) {
       this.queries.transaction(() => {
-        if (existingFile) {
-          this.queries.deleteFile(filePath);
-        }
+        // An interrupted chunked store has nodes but no final file record.
+        // Delete those too: the source may have changed before recovery.
+        this.queries.deleteFile(filePath);
         this.queries.storeFileBundle({
           nodes: validNodes,
           edges: validEdges,
@@ -3854,10 +3854,35 @@ export class ExtractionOrchestrator {
       return;
     }
 
-    // Delete existing data for this file
-    if (existingFile) {
+    // The chunked path deliberately yields between commits. Persist incoming
+    // references in the SAME transaction as deletion, so interruption cannot
+    // lose unchanged callers after their target's nodes cascade away.
+    const recoverableIncoming = crossFileIncomingEdges
+      .map((edge) => resurrectRefFromDroppedEdge(edge))
+      .filter((ref): ref is UnresolvedReference => ref !== null);
+    const previousIndexState = this.queries.getMetadata('index_state');
+    this.queries.transaction(() => {
       this.queries.deleteFile(filePath);
-    }
+      if (recoverableIncoming.length > 0) {
+        this.queries.insertUnresolvedRefsBatch(recoverableIncoming);
+      }
+      this.queries.upsertFile({
+        path: filePath,
+        contentHash: 'incomplete',
+        language,
+        size: -1, // cannot match the stat pre-filter, even for unchanged bytes
+        modifiedAt: stats.mtimeMs,
+        indexedAt: Date.now(),
+        nodeCount: 0,
+        errors: [{
+          message: 'File storage is incomplete; sync will retry or remove it.',
+          filePath,
+          severity: 'error',
+          code: 'store_incomplete',
+        }],
+      });
+      this.queries.setMetadata('index_state', 'indexing');
+    });
 
     // Insert nodes (chunked — see STORE_CHUNK above)
     for (let i = 0; i < validNodes.length; i += STORE_CHUNK) {
@@ -3881,20 +3906,22 @@ export class ExtractionOrchestrator {
     // all. `insertEdges` still filters to endpoints that exist. This closes
     // the #899 edge-drop on `sync`.
     //
-    // Edges whose callee (target) was renamed/removed during the re-index, or
-    // can't be told apart from a same-named sibling (#2276), are not silently
-    // dropped or guessed at: each is resurrected as its ORIGINAL unresolved
-    // ref (stamped on the edge as metadata.refName/refKind at creation) so
-    // the same sync's resolution sweep can rebind it to the right definition
-    // here or an alternative one elsewhere, or park it as status='failed' to
-    // be retried when the symbol reappears — the removal-side counterpart of
-    // #1240. Edges without refName (built before the stamp existed, or
-    // synthesized) still drop silently: reconstructing a ref from the
-    // target's plain name would strip receiver/qualifier context and risk a
-    // rebind a full re-index would never make.
-    if (crossFileIncomingEdges.length > 0) {
+    // Edges whose callee (target) was renamed/removed during the re-index (no
+    // matching re-indexed node) are not silently dropped anymore: each is
+    // resurrected as its ORIGINAL unresolved ref (stamped on the edge as
+    // metadata.refName/refKind at creation) so the same sync's resolution
+    // sweep can rebind it to an alternative definition elsewhere, or park it
+    // as status='failed' to be retried when the symbol reappears — the
+    // removal-side counterpart of #1240. Edges without refName (built before
+    // the stamp existed, or synthesized) still drop silently: reconstructing
+    // a ref from the target's plain name would strip receiver/qualifier
+    // context and risk a rebind a full re-index would never make.
+    // Stamped resolution edges are already durable pending refs. Only legacy
+    // or synthesized edges without reconstructible refs need the old remap.
+    const incomingToRemap = crossFileIncomingEdges.filter((edge) => !resurrectRefFromDroppedEdge(edge));
+    if (incomingToRemap.length > 0) {
       this.reattachCrossFileEdges(
-        crossFileIncomingEdges,
+        incomingToRemap,
         priorNodes,
         validNodes,
         language,
@@ -3921,7 +3948,10 @@ export class ExtractionOrchestrator {
       errors: result.errors.length > 0 ? result.errors : undefined,
       generated,
     };
-    this.queries.upsertFile(fileRecord);
+    this.queries.transaction(() => {
+      this.queries.upsertFile(fileRecord);
+      this.queries.setMetadata('index_state', previousIndexState ?? '');
+    });
   }
 
   /**

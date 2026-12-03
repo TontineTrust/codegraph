@@ -46,14 +46,14 @@ export function indexedHashInput(size: number, content: () => string): string {
  * open itself. Throws what a failed open or read throws.
  */
 export function readSourceText(file: string, encoding: BufferEncoding = 'utf-8'): string | null {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
-  try {
-    const stats = fs.fstatSync(fd);
-    if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return null;
-    return fs.readFileSync(fd, encoding);
-  } finally {
-    fs.closeSync(fd);
-  }
+  return readBoundedSourceSync(file).bytes?.toString(encoding) ?? null;
+}
+
+/** Source renderers omit files that can no longer be read within their budget. */
+export function readSourceTextSync(file: string, limit = MAX_SOURCE_FILE_SIZE_BYTES): string {
+  const { bytes } = readBoundedSourceSync(file, limit);
+  if (!bytes) throw new Error('Source exceeds the read limit');
+  return bytes.toString('utf8');
 }
 
 /** What a name that isn't a regular file throws: to every caller, a file that can't be read. */
@@ -175,7 +175,7 @@ export async function readBoundedSource(file: string): Promise<BoundedSource> {
   const initial = await fsp.stat(file);
   assertRegularFile(initial);
   if (initial.size > MAX_SOURCE_FILE_SIZE_BYTES) return { stats: initial, bytes: null };
-  const handle = await fsp.open(file, 'r');
+  const handle = await fsp.open(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
     let stats = await handle.stat();
     assertRegularFile(stats);
@@ -201,26 +201,27 @@ export async function readBoundedSource(file: string): Promise<BoundedSource> {
 }
 
 /** Synchronous {@link readBoundedSource}. */
-export function readBoundedSourceSync(file: string): BoundedSource {
+export function readBoundedSourceSync(file: string, limit = MAX_SOURCE_FILE_SIZE_BYTES): BoundedSource {
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid source byte limit');
   const initial = fs.statSync(file);
   assertRegularFile(initial);
-  if (initial.size > MAX_SOURCE_FILE_SIZE_BYTES) return { stats: initial, bytes: null };
-  const fd = fs.openSync(file, 'r');
+  if (initial.size > limit) return { stats: initial, bytes: null };
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
     let stats = fs.fstatSync(fd);
     assertRegularFile(stats);
-    if (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return { stats, bytes: null };
+    if (stats.size > limit) return { stats, bytes: null };
     const chunks: Buffer[] = [];
     let size = 0;
-    while (size <= MAX_SOURCE_FILE_SIZE_BYTES) {
-      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, MAX_SOURCE_FILE_SIZE_BYTES + 1 - size));
+    while (size <= limit) {
+      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, limit + 1 - size));
       const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, size);
       if (!bytesRead) break;
       chunks.push(chunk.subarray(0, bytesRead));
       size += bytesRead;
     }
     stats = fs.fstatSync(fd);
-    if (size > MAX_SOURCE_FILE_SIZE_BYTES || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) {
+    if (size > limit || stats.size > limit) {
       stats.size = Math.max(size, stats.size);
       return { stats, bytes: null };
     }

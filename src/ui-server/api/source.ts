@@ -39,7 +39,7 @@ import * as path from 'path';
 import type { FileRecord } from '../../types';
 import type { CodeGraph } from '../../index';
 import { resolveProjectFile } from '../security';
-import { indexedHashInput } from '../../file-limits';
+import { indexedHashInput, readBoundedSourceSync } from '../../file-limits';
 import { highlightLines, type HighlightResult } from '../highlight';
 import { ApiError, badRequest, intParam, notFound, textParam } from './respond';
 
@@ -181,7 +181,8 @@ export function readIndexedFileText(
     const absolute = resolveProjectFile(projectRoot, found.storedPath);
     const stats = fs.statSync(absolute);
     if (!stats.isFile() || stats.size > maxBytes) return null;
-    return fs.readFileSync(absolute, 'utf8');
+    const source = readBoundedSourceSync(absolute, maxBytes);
+    return source.bytes?.toString('utf8') ?? null;
   } catch {
     return null;
   }
@@ -212,9 +213,8 @@ export function hasDriftedOnDisk(
     if (stats.size === record.size && Math.floor(stats.mtimeMs) === Math.floor(record.modifiedAt)) {
       return false;
     }
-    // A file over the index's size limit is stored as its size stamp (#1910),
-    // so it is compared as one — without reading it.
-    const hashed = indexedHashInput(stats.size, () => fs.readFileSync(absolute, 'utf-8'));
+    const source = readBoundedSourceSync(absolute);
+    const hashed = indexedHashInput(source.stats.size, () => source.bytes!.toString('utf8'));
     return createHash('sha256').update(hashed).digest('hex') !== record.contentHash;
   } catch {
     return false;
@@ -253,8 +253,12 @@ export function readFileShape(
     if (stats.size > MAX_SOURCE_BYTES) {
       return { drift: false, totalLines: null, reason: 'The file is too large to read here.' };
     }
-    const content = fs.readFileSync(absolute, 'utf-8');
-    const hashed = indexedHashInput(stats.size, () => content);
+    const source = readBoundedSourceSync(absolute, MAX_SOURCE_BYTES);
+    if (!source.bytes) {
+      return { drift: false, totalLines: null, reason: 'The file is too large to read here.' };
+    }
+    const content = source.bytes.toString('utf8');
+    const hashed = indexedHashInput(source.stats.size, () => content);
     const drift = createHash('sha256').update(hashed).digest('hex') !== record.contentHash;
     return {
       drift,
@@ -388,8 +392,18 @@ export async function buildSource(
 
   let content: string;
   try {
-    content = fs.readFileSync(absolute, 'utf-8');
+    const source = readBoundedSourceSync(absolute, MAX_SOURCE_BYTES);
+    // A writer can grow the source after the preliminary stat above. Retain
+    // the same 400 response, without allocating or rendering its extra bytes.
+    if (!source.bytes) {
+      throw badRequest(
+        `${base.file} is ${Math.round(source.stats.size / 1024 / 1024)} MB — too large to serve as source.`
+      );
+    }
+    stats = source.stats;
+    content = source.bytes.toString('utf8');
   } catch (err) {
+    if (err instanceof ApiError) throw err;
     throw new ApiError(
       'internal',
       `Could not read ${base.file}: ${err instanceof Error ? err.message : String(err)}`

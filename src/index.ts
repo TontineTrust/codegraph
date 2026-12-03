@@ -979,6 +979,12 @@ export class CodeGraph {
         // as the run's, leaving out resolution and linking (#2334).
         result.durationMs = Date.now() - startedAt;
         return result;
+      } catch (error) {
+        // A re-index may have committed files before failing, including the
+        // Haskell invalidation replay. Recovery can have no filesystem delta,
+        // so it must not reuse caches from before those committed writes.
+        this.resolver.clearCaches();
+        throw error;
       } finally {
         // Restore the auto-checkpoint interval AFTER the fold-up above so the
         // next ordinary write doesn't inherit a giant inline checkpoint. On
@@ -2019,6 +2025,13 @@ export class CodeGraph {
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         return result;
+      } catch (error) {
+        // Extraction can commit before a later callback/checkpoint fails. Its
+        // Haskell invalidation marker may already be cleared, and the next
+        // sync may have no filesystem delta. Its orphan sweep must not reuse
+        // the pre-write known-name/import/canonical-origin caches.
+        this.resolver.clearCaches();
+        throw error;
       } finally {
         // Mirror indexAll's teardown: stop the valve, then restore the
         // auto-checkpoint interval (runMaintenance above already folded the

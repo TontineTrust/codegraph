@@ -957,7 +957,10 @@ export class ReferenceResolver {
     if (this.fileCache.has(filePath)) {
       return this.fileCache.get(filePath)!;
     }
-    const fullPath = path.join(this.projectRoot, filePath);
+    // Resolution shares indexing's deliberate support for in-root symlinks
+    // to external source trees, but module strings must not escape lexically.
+    const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
+    if (!fullPath) return null;
     try {
       // Import resolvers may follow package metadata to an archive (`file:*.har`,
       // for example). Reject anything extraction would not accept before UTF-8
