@@ -87,9 +87,7 @@ const QUALIFIED_REFERENCE_RE = new RegExp(`^(${HASKELL_MODULE_NAME_SOURCE})::(.+
 
 function firstDescendant(node: SyntaxNode, types: ReadonlySet<string>): SyntaxNode | null {
   if (types.has(node.type)) return node;
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (!child) continue;
+  for (const child of node.namedChildren) {
     const hit = firstDescendant(child, types);
     if (hit) return hit;
   }
@@ -655,9 +653,7 @@ function extendGroupedNode(node: SyntaxNode, existing: NonNullable<ReturnType<ty
 function visitFunctionPayload(node: SyntaxNode, functionId: string, ctx: ExtractorContext): void {
   ctx.pushScope(functionId);
   const explicitPattern = getChildByField(node, 'pattern');
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (!child) continue;
+  for (const child of node.namedChildren) {
     if (
       child.type === 'match'
       || child.type === 'patterns'
@@ -2235,10 +2231,7 @@ function handleDataDeclaration(
         if (selector) recordSelectors.set(field, selector);
       }
     }
-    for (let i = 0; i < current.namedChildCount; i++) {
-      const child = current.namedChild(i);
-      if (child) walk(child);
-    }
+    for (const child of current.namedChildren) walk(child);
   };
   walk(node);
   ctx.popScope();
@@ -2570,9 +2563,7 @@ const TEMPLATE_QUOTE_NODES = new Set(['quote', 'typed_quote']);
  */
 function handleTemplateQuote(node: SyntaxNode, ctx: ExtractorContext): boolean {
   const visitCurrentStageSplices = (current: SyntaxNode): void => {
-    for (let i = 0; i < current.namedChildCount; i++) {
-      const child = current.namedChild(i);
-      if (!child) continue;
+    for (const child of current.namedChildren) {
       if (TEMPLATE_QUOTE_NODES.has(child.type)) continue;
       if (child.type === 'splice') {
         const expression = getChildByField(child, 'expression');

@@ -4158,6 +4158,18 @@ function extractHaskellReExportsFromStripped(cleaned: string, imports: ImportMap
     ...(imp.excludedParentExports ? { excludedParentExports: imp.excludedParentExports } : {}),
     ...(imp.excludedParentChildren ? { excludedParentChildren: imp.excludedParentChildren } : {}),
   });
+  const routes = getHaskellImportRouteIndex(imports);
+  // A wildcard and an explicit binding can both contribute. Keep their source
+  // order, since it is part of the persisted import-surface fingerprint.
+  let importOrder: Map<ImportMapping, number> | undefined;
+  const routesFor = (name: string, qualifier?: string): ImportMapping[] => {
+    if (qualifier !== undefined) return routes.namespacesByLocalName.get(qualifier) ?? [];
+    const named = routes.explicitByLocalName.get(name);
+    if (!named) return routes.wildcards;
+    if (!routes.wildcards.length) return named;
+    importOrder ??= new Map(imports.map((imp, index) => [imp, index]));
+    return [...named, ...routes.wildcards].sort((a, b) => importOrder!.get(a)! - importOrder!.get(b)!);
+  };
   const mappingExposes = (
     imp: ImportMapping,
     name: string,
@@ -4204,7 +4216,7 @@ function extractHaskellReExportsFromStripped(cleaned: string, imports: ImportMap
     qualifier?: string,
   ): ImportMapping[] => {
     const seen = new Set<string>();
-    return imports.flatMap((imp): ImportMapping[] => {
+    return routesFor(name, qualifier).flatMap((imp): ImportMapping[] => {
       // A leaf export may have entered scope as a grouped child. Retain each
       // possible imported owner instead of requiring the export list to use
       // the same grouping syntax as the import list.
@@ -4236,8 +4248,7 @@ function extractHaskellReExportsFromStripped(cleaned: string, imports: ImportMap
       // `module X` exports entities in scope both as X.name and as name.
       // An unqualified import supplies both itself; a qualified-only route
       // needs an identity intersection with the other unqualified imports.
-      for (const imp of imports) {
-        if (!imp.isNamespace || imp.localName !== moduleMatch[1]) continue;
+      for (const imp of routes.namespacesByLocalName.get(moduleMatch[1]!) ?? []) {
         pushUnique({
           kind: 'wildcard',
           source: imp.source,
@@ -7305,8 +7316,6 @@ function findExportedSymbolWalk(
     // Haskell uses this set as a synchronous recursion stack; finally restores
     // it before another route runs. Other languages retain their shared
     // visited set to visit converging barrels once per lookup.
-    const branchVisited = (): Set<string> => visited;
-
     const exportIndex = getFileExportIndex(filePath, context);
     const exportedNames = language === 'haskell'
       ? want.haskellNameVariants ?? haskellNodeNameVariants(want.exportedName)
@@ -7450,7 +7459,7 @@ function findExportedSymbolWalk(
         },
         language,
         context,
-        branchVisited(),
+        visited,
         depth + 1,
         traversal,
         members,
@@ -7477,31 +7486,21 @@ function findExportedSymbolWalk(
         const next = resolveImportPath(rex.source, filePath, language, context);
         const rest = want.memberName.slice(dot + 1);
         return next
-          ? findExportedSymbolWalk(next, { ...want, exportedName: rest.split('.')[0]!, memberName: rest }, language, context, branchVisited(), depth + 1, traversal, members)
+          ? findExportedSymbolWalk(next, { ...want, exportedName: rest.split('.')[0]!, memberName: rest }, language, context, visited, depth + 1, traversal, members)
           : undefined;
       }
     }
 
     if (haskellMode) {
       for (const rex of reExportIndex.wildcards) {
-        if (language === 'haskell' && rex.packageQualifier !== undefined) continue;
-        const visibility = language === 'haskell' ? getHaskellVisibilityIndex(rex) : undefined;
-        if (language === 'haskell'
-          && !haskellReExportCouldExposeName(
-            rex,
-            want.exportedName,
-            want.haskellNamespace,
-            visibility,
-          )) continue;
+        if (rex.packageQualifier !== undefined) continue;
+        const visibility = getHaskellVisibilityIndex(rex);
+        if (!haskellReExportCouldExposeName(rex, want.exportedName, want.haskellNamespace, visibility)) continue;
         const next = resolveImportPath(rex.source, filePath, language, context);
         if (!next) continue;
-        const restrictedParents = visibility
-          ? haskellRestrictedParents(visibility, want.exportedName, want.haskellNamespace)
-          : [];
+        const restrictedParents = haskellRestrictedParents(visibility, want.exportedName, want.haskellNamespace);
         const clearsParent = rex.haskellClearParent === true
-          && (visibility
-            ? visibility.includedNames?.has(want.exportedName) === true
-            : rex.includedNames?.includes(want.exportedName) === true);
+          && visibility.includedNames?.has(want.exportedName) === true;
         const parentAlternativeSet = want.haskellParentAlternatives && restrictedParents.length > 0
           ? new Set(want.haskellParentAlternatives)
           : undefined;
@@ -7526,7 +7525,7 @@ function findExportedSymbolWalk(
           inheritedParentAlternatives = parentVariants as string[];
           parentVariants = [undefined];
         }
-        const restrictsHaskellNode = visibility?.restrictsNode === true || rex.haskellVerifyExportParent || rex.haskellRequireUnqualified;
+        const restrictsHaskellNode = visibility.restrictsNode === true || rex.haskellVerifyExportParent || rex.haskellRequireUnqualified;
         // An unrestricted wildcard is the identity predicate. Retain the inherited
         // restrictions without growing a closure chain at every facade hop.
         const haskellAllows = restrictsHaskellNode
@@ -7552,7 +7551,7 @@ function findExportedSymbolWalk(
             },
             language,
             context,
-            branchVisited(),
+            visited,
             depth + 1,
             traversal,
           );
@@ -7561,24 +7560,20 @@ function findExportedSymbolWalk(
             return HASKELL_EXPORT_AMBIGUOUS;
           }
           if (chained && (!restrictsHaskellNode || haskellReExportAllows(rex, want.exportedName, chained))) {
-            if (language === 'haskell') {
-              addHaskellCandidate(chained);
-              // Every candidate has passed the complete path predicate and parent
-              // namespace checks; later routes cannot make two targets unique.
-              if (haskellAmbiguous) return HASKELL_EXPORT_AMBIGUOUS;
-              if (chained.id === haskellSingleton) return chained;
-            } else return chained;
+            addHaskellCandidate(chained);
+            // Every candidate has passed the complete path predicate and parent
+            // namespace checks; later routes cannot make two targets unique.
+            if (haskellAmbiguous) return HASKELL_EXPORT_AMBIGUOUS;
+            if (chained.id === haskellSingleton) return chained;
           }
         }
       }
 
       return uniqueHaskellCandidate();
     }
-    //    forwarding source. This is the barrel-of-barrels case. A source's own
-    //    export of the name answers before any source's member of an object,
-    //    whichever `export *` line comes first (#3233): the members are the
-    //    second pass, over the same sources afresh.
-    const wildcards = reExports.filter((rex) => rex.kind === 'wildcard');
+    // A wildcard source's own export precedes any source's object member,
+    // regardless of import order (#3233). Only the second pass accepts members.
+    const wildcards = reExportIndex.wildcards;
     const passes: MemberAnswers[] = members === 'after' && wildcards.length > 0 ? ['no', 'yes'] : [members];
     const before = passes.length > 1 ? new Set(visited) : visited;
     for (const [i, pass] of passes.entries()) {

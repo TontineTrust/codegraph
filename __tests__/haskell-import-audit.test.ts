@@ -32,6 +32,18 @@ describe('Haskell import audit regressions', () => {
     return current.getOutgoingEdges(caller.id).map((edge) => ({ edge, target: current.getNode(edge.target)! }));
   }
 
+  it('keeps named and wildcard re-export paths in import order and isolates qualified names', () => {
+    const source = [
+      'module Facade (item, Q.picked) where',
+      'import First',
+      'import Named (item)',
+      'import Last',
+      'import qualified Specific as Q (picked)',
+    ].join('\n');
+    expect(extractReExports(source, 'haskell').map((entry) => entry.source))
+      .toEqual(['First', 'Named', 'Last', 'Specific']);
+  });
+
   it('preserves long dash operators and comment boundaries in import surfaces', () => {
     const operator = `${'-'.repeat(65536)}+`;
     const source = [

@@ -2001,7 +2001,8 @@ export class ReferenceResolver {
     const names = /^[A-Za-z_][A-Za-z0-9_']*$/.test(localName)
       ? [localName]
       : [localName, `(${localName})`];
-    const candidates = [...new Map(names.flatMap((name) => this.context.getNodesByName(name))
+    const candidates = [...new Map(names.flatMap((name) => this.context.getNodesInFileNamed?.(ref.filePath, name)
+      ?? this.context.getNodesByName(name))
       .filter((node) => node.filePath === ref.filePath && node.language === 'haskell')
       .map((node) => [node.id, node])).values()];
     const qualifierIsImportAlias = selfQualified && this.context
