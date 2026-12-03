@@ -8,17 +8,15 @@
 // Compile cache FIRST: the worker's boot cost is dominated by re-requiring
 // the extraction module graph; the persistent V8 cache (Node ≥22.8) makes
 // that a bytecode load instead of a recompile. Safe no-op when unavailable.
-try {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  (require('node:module') as { enableCompileCache?: () => void }).enableCompileCache?.();
-} catch { /* cache is best-effort */ }
+import '../compile-cache';
 
 import { parentPort } from 'worker_threads';
+import * as path from 'path';
 import { extractFromSource } from './tree-sitter';
 import { detectLanguage, loadGrammarsForLanguages, resetParser } from './grammars';
 import { tryKernelExtractRaw } from './kernel';
 import { commonJsRequireRefs } from './commonjs-requires';
-import { getAllFrameworkResolvers, getApplicableFrameworks } from '../resolution/frameworks';
+import { frameworks } from './lazy-frameworks';
 import { mayDefineCppMacroMethods } from './languages/cpp-macro-methods';
 import type { Language, ExtractionResult } from '../types';
 
@@ -92,16 +90,27 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // an extract() hook: those merge extra nodes/refs into the DECODED
       // result inside extractFromSource, so such files keep the decoded path.
       // So does a C++ file that may define methods with its own macros: they
-      // are minted after the kernel, in extractFromSource.
+      // are minted after the kernel, in extractFromSource. And so does an
+      // Objective-C++ `.mm` file: extractFromSource reads its C++ with the C++
+      // grammar and the rest with the Objective-C one (objcpp-extractor.ts),
+      // each through the kernel, where the fast path would read it whole. So
+      // does a CFScript `.cfs` file: extractFromSource hands it to the CFML
+      // extractor (cfml-extractor.ts), which names its component after the
+      // file, and reaches the kernel from there.
       let result: ExtractionResult | undefined;
       const frameworksNeedDecode =
         frameworkNames && frameworkNames.length > 0
-          ? getApplicableFrameworks(
-              getAllFrameworkResolvers().filter((r) => frameworkNames.includes(r.name)),
+          ? frameworks().getApplicableFrameworks(
+              frameworks().getAllFrameworkResolvers().filter((r) => frameworkNames.includes(r.name)),
               language
             ).some((fw) => !!fw.extract)
           : false;
-      if (!frameworksNeedDecode && !(language === 'cpp' && mayDefineCppMacroMethods(content!))) {
+      if (
+        !frameworksNeedDecode &&
+        !(language === 'cpp' && mayDefineCppMacroMethods(content!)) &&
+        !(language === 'objc' && path.extname(filePath!).toLowerCase() === '.mm') &&
+        language !== 'cfscript'
+      ) {
         const raw = tryKernelExtractRaw(filePath!, content!, language);
         if (raw) {
           result = {

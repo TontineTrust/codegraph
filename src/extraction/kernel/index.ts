@@ -14,11 +14,14 @@
  *   CODEGRAPH_KERNEL=0                  (kill switch, everything → wasm).
  */
 
+import * as path from 'path';
 import type { ExtractionResult, Language } from '../../types';
 import { commonJsRequireRefs } from '../commonjs-requires';
+import { indexParseBudgetMs, parseTimeoutResult } from '../parse-budget';
 import { EXTRACTORS } from '../languages';
 import { getKernel, kernelSupports } from './loader';
 import { decodeExtractBuffers } from './decode';
+import { pushAll } from '../../utils';
 import {
   KERNEL_ABI_VERSION as LAYOUT_ABI,
   META as LAYOUT_META,
@@ -33,20 +36,42 @@ export { decodeExtractBuffers } from './decode';
  * per-language tracker in docs/design/rust-kernel-migration-plan.md §4).
  * Per-file safety valve regardless of routing: a file whose parse tree
  * contains ERRORS defers to the wasm extractor (error recovery differs
- * between UTF-8 and UTF-16 parsing — wasm's recovery is canonical).
+ * between UTF-8 and UTF-16 parsing — wasm's recovery is canonical), unless
+ * the language's error-tree policy lets the kernel parse the file again as
+ * UTF-16, which builds the reference's own tree, and read that
+ * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
+ * Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang do so,
+ * and C++ for its all-ASCII files; the rest still defer.
+ * Python, Java, Go, C, Objective-C and Pascal parse every file once, as UTF-16
+ * only (that tree is the reference's on every text for them), so a file with
+ * an error costs them one native parse, not two.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
   'tsx',
   'javascript',
   'jsx',
+  // Java reads its files with parse errors natively too (2026-12-02), on the
+  // same UTF-16 parse as Python, at parity in emission order
+  // (docs/design/kernel-error-trees.md): no Java file defers for a parse error.
   'java',
+  // Python reads its files with parse errors natively too (2026-12-02): the
+  // kernel parses them as UTF-16, the reference's own tree, and is at
+  // parity on them in emission order (docs/design/kernel-error-trees.md), so
+  // no Python file defers for a parse error.
   'python',
+  // Go reads its files with parse errors natively too (2026-12-02), on the
+  // same UTF-16 parse, at parity in emission order
+  // (docs/design/kernel-error-trees.md): no Go file defers for a parse error.
   'go',
   // R7a (2026-07-17): parity swept 0-diff on redis/git/fmt/protobuf/ALS
-  // (2,389 files compared) + full-init dump-diffs byte-identical; erroring
-  // files defer per-file to wasm (routine for macro-heavy C/C++ — see
-  // scripts/kernel-parity.mjs --max-deferral).
+  // (2,389 files compared) + full-init dump-diffs byte-identical. C and C++
+  // read their files with parse errors natively too (2026-12-02), routine for
+  // macro-heavy code: the kernel parses them as UTF-16, the reference's
+  // own tree, and is at parity on them in emission order
+  // (docs/design/kernel-error-trees.md). C reads every such file; C++ every
+  // all-ASCII one (its scanner asks the platform about characters), so only
+  // a C++ file with a parse error and a character outside ASCII defers.
   'c',
   'cpp',
   // R7b (2026-07-20): parity swept 0-diff on ripgrep/tokio/rust-analyzer
@@ -111,6 +136,137 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // --max-deferral 0.3; the RATE, not the count, is the signal (flutter
   // HEAD drifts).
   'dart',
+  // Milestone 1 of the all-Rust engine (2026-11-30): parity swept 0-diff on
+  // nix-darwin / home-manager / ALL of nixpkgs + full-init dump-diffs
+  // byte-identical. Nix reads its files with parse errors natively too
+  // (2026-12-02), on the same UTF-16 parse as Python, at parity in emission
+  // order (docs/design/kernel-error-trees.md): no Nix file defers for a parse
+  // error, so any deferral on a nix sweep is a walker-bug signal.
+  'nix',
+  // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on CompactGUI/
+  // PolicyPlus/PCL/staxrip/SCrawler + roslyn's VB compiler (1,552 clean files,
+  // full objects in order) + full-init dump-diffs byte-identical. The native
+  // grammar is the patched govindbanura revision the shipped wasm rebuilds
+  // byte-identical from. Error incidence 0–13% both-arm grammar reality
+  // (column-0 GoTo labels, `x!Key` dictionary access, unsupported `Default`
+  // members) — SCrawler/PCL sweeps use --max-deferral 0.2; a deferral JUMP is
+  // the bug signal. preParse (the appended final newline) rides the hoist.
+  'vbnet',
+  // Milestone 1 (2026-11-30): parity swept 0-diff on terraform-aws-vpc /
+  // terraform-google-kubernetes-engine / cloudposse terraform-aws-components
+  // + terraform-aws-eks and opentofu's .tf/.tfvars/.tofu files (4,004 clean
+  // files byte-parity of 4,007) + full-init dump-diffs byte-identical ×4. Error incidence is
+  // ~0% (the only deferrals are opentofu's deliberately invalid testdata,
+  // both-arm): any deferral on an ordinary module sweep is a walker-bug signal.
+  'terraform',
+  // Rust-port milestone 1 (2026-11-30): a dialect of the TS/JS walker (the
+  // reference is TypeScript's extractor plus the ArkUI shapes). Parity swept
+  // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
+  // monorepo + full-init dump-diffs byte-identical; the native grammar is
+  // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
+  // wasm. Error incidence 0-0.3% both-arm: a deferral JUMP is the bug
+  // signal. preParse (TypeScript's, offset-preserving) rides the hoist.
+  'arkts',
+  // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on v3-core/
+  // openzeppelin-contracts/chainlink-evm/optimism contracts-bedrock + the
+  // solc compiler's own semantic/syntax test corpus (6,017 clean files) +
+  // full-init dump-diffs byte-identical ×3. Error incidence is the 2024
+  // grammar's lag behind the language (named mapping parameters, file-level
+  // events, `using … global`): 0% on v3-core, 3% chainlink, 13% OZ, both
+  // arms. Solidity reads those files natively too (2026-12-02), on the same
+  // UTF-16 parse as Python and Java, at parity in emission order
+  // (docs/design/kernel-error-trees.md): no Solidity file defers for a parse
+  // error, so any Solidity deferral is the bug signal.
+  'solidity',
+  // Rust port milestone 1 (2026-11-30): parity swept 0-diff on cowboy/
+  // ejabberd/emqx (3,112 clean files incl. the OTP .app/.app.src resource
+  // files) + full-init dump-diffs byte-identical ×3. Erlang error incidence
+  // is 0% on cowboy/ejabberd and 0.51% on emqx (newer syntax the 0.19
+  // grammar lacks, both arms). Since 2026-12-02 a file with a parse error is
+  // read natively too (policy All, docs/design/kernel-error-trees.md): no
+  // Erlang file defers for a parse error, so any deferral is a walker-bug
+  // signal.
+  'erlang',
+  // Objective-C, routed by default since 2026-12-02. The walker was at parity
+  // (0-diff on AFNetworking / SDWebImage / react-native) but opt-in, because
+  // a quarter to a third of real Objective-C files have parse errors and each
+  // paid a native parse before the wasm one. The kernel now reads those files
+  // itself, on the same UTF-16 parse as Python, at parity in emission order
+  // (docs/design/kernel-error-trees.md): no Objective-C file defers for a
+  // parse error, so none is parsed by both engines. A `.mm` reaches the kernel in parts
+  // (objcpp-extractor.ts): its Objective-C parts here, its C++ parts as C++.
+  // Parity 0-diff in emission order on AFNetworking / SDWebImage / Texture /
+  // YYKit / realm-swift / FLEX / RestKit / ShareKit / CocoaLumberjack /
+  // asi-http-request (3,314 files, 364 read from a tree with an error, 318
+  // `.mm` on the engine path) + full-init graphs identical to the reference's
+  // on all ten. Extraction measured 1.21x-2.48x faster than the reference on
+  // the ten (realm-swift, the most error-heavy, 1.21x).
+  'objc',
+  // Pascal / Delphi (2026-12-02): the walker is at parity (0-diff on SynEdit /
+  // HeidiSQL / mORMot2 / DelphiMVCFramework / DWScript / doublecmd / jcl /
+  // graphics32 / horse, full objects in emission order) and reads the files
+  // with parse errors natively too, a quarter to most of real Pascal code
+  // (Delphi syntax the grammar lacks even after preParse): the kernel parses
+  // them as UTF-16, the reference's own tree, and reads the routine
+  // headers of the source text where that tree has errors, as the reference
+  // does (docs/design/kernel-error-trees.md). No Pascal file defers for a
+  // parse error. Every Pascal file is parsed once, as UTF-16 only (until
+  // 2026-12-03 a broken one paid a UTF-8 parse first, which seldom stopped
+  // early on Pascal). Built with clang the parse costs 0.6x the wasm parse,
+  // and whole-repository extraction measured 1.71x-2.50x the reference's
+  // speed on the nine repositories on macOS (DWScript, 84% of its files
+  // broken, 4.9 vs 8.3 s; mORMot2 6.4 vs 11.5 s). Built with MSVC the native
+  // Pascal parse measured 1.35-2x the wasm one (Windows, 2026-12-01), so
+  // there the parse alone can cost more than the reference's: what each
+  // platform measured is in docs/design/kernel-error-trees.md.
+  // Signatures read the source as written: the route point passes it when
+  // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
+  // reaches the walker (isDelphiForm).
+  'pascal',
+  // COBOL: routed by default by the maintainer's decision (2026-12-02: the
+  // native engine is the default, not the TypeScript one), now that the
+  // kernel reads its files with parse errors itself (a quarter to a half of
+  // real COBOL files have one): it parses them again as UTF-16, the
+  // reference's own tree, at parity in emission order
+  // (docs/design/kernel-error-trees.md), so no COBOL file defers for a parse
+  // error. Not routed before (2026-12-01) because each such file paid a
+  // native parse before the wasm one: 0.95x of the reference on beg-cobol and
+  // 0.84x to 0.91x on five repositories of small files (mapa, cobol-check,
+  // cobol-unit-test, COBOL-Roguelike, cobol-programming-course).
+  // Measured after the change (2026-12-02, macOS, extraction of every COBOL
+  // file routed against the reference, medians of five interleaved rounds):
+  // 2.26x-6.26x the reference's speed on thirteen repositories, those five
+  // among them (mapa 2.26x, cobol-check 2.70x, cobol-unit-test 3.79x,
+  // COBOL-Roguelike 3.27x, cobol-programming-course 3.65x), beg-cobol 2.73x,
+  // CardDemo 6.26x, CobolCraft 5.00x, proleap 5.64x, cics-genapp 4.23x, koopa
+  // 5.88x, with every file that has an error parsed twice natively (UTF-8,
+  // then UTF-16).
+  // preParse (the free-format shift and the SQL include periods) rides the
+  // hoist: both arms parse and report positions in its output.
+  'cobol',
+  // CFScript and CFQuery: routed by default by the maintainer's decision
+  // (2026-12-02: the native engine is the default, not the TypeScript one).
+  // One walker reads the parts of a CFML file the CFML extractor hands a
+  // grammar (a bare-script file, `<cfscript>` bodies and tag expressions as
+  // cfscript, `<cfquery>` bodies as cfquery), reached through
+  // extractWithGrammar; the tag walk (`cfml`) stays TypeScript. Engine-path
+  // parity 0-diff in emission order on fw1 / coldbox-platform / Preside-CMS /
+  // cfwheels / farcrycore / all of Lucee and five more repositories, full-init
+  // dumps byte-identical, graphs identical to the reference's routed or not.
+  // Extraction of every CFML file, routed against the reference
+  // (tree-sitter-cfml 0.26.46, re-measured 2026-12-02 on macOS): 1.23x-1.89x
+  // the reference's speed on ten of eleven repositories (fw1 1.84x,
+  // coldbox-platform 1.82x, Lucee 1.65x, ContentBox 1.58x, farcrycore 1.23x,
+  // commandbox 1.73x, Preside-CMS 1.74x, cfwheels 1.88x, TestBox 1.89x, qb
+  // 1.85x), but 0.76x on MasaCMS (1.31x without the file below). A part
+  // with a parse error still pays a native parse before the wasm one until
+  // the kernel reads CFScript and CFQuery trees with errors itself
+  // (docs/design/kernel-error-trees.md). That is what MasaCMS pays for: its
+  // `core/templates/theme.zip.cfm`, a 1.5 MB zip archive with a .cfm name,
+  // is read as one bare script, parsed natively for about 2 s, defers, and
+  // is parsed again by the wasm grammar.
+  'cfscript',
+  'cfquery',
 ]);
 
 /**
@@ -142,6 +298,28 @@ function preParsedSource(filePath: string, source: string, language: Language): 
 }
 
 /**
+ * The source as written, for the kernel to read signatures from, when the
+ * language's signatures read it (`signatureAsWritten`: Pascal, whose preParse
+ * blanks parameter attributes a signature still shows) and preParse changed
+ * the file. Undefined otherwise, which leaves the kernel call as it was.
+ */
+function signatureSourceFor(source: string, pre: string, language: Language): string | undefined {
+  return pre !== source && EXTRACTORS[language]?.signatureAsWritten === true ? source : undefined;
+}
+
+/**
+ * A Delphi form (`.dfm`, `.fmx`) is language `pascal` but is no Pascal source:
+ * extractFromSource hands it to DfmExtractor before any grammar is asked. The
+ * parse worker's undecoded fast path is tried first, so it must step aside
+ * for one too, or the Pascal walker would parse the form.
+ */
+function isDelphiForm(filePath: string, language: Language): boolean {
+  if (language !== 'pascal') return false;
+  const ext = path.extname(filePath).toLowerCase();
+  return ext === '.dfm' || ext === '.fmx';
+}
+
+/**
  * Whether the file's re-exports keep their statements as written while the
  * kernel reads the preParsed bytes (`reExportAsWritten`: TypeScript's
  * `export type *`, #2474). The decoded result then takes those import nodes'
@@ -150,6 +328,19 @@ function preParsedSource(filePath: string, source: string, language: Language): 
  */
 function keepsReExportsAsWritten(source: string, pre: string, language: Language): boolean {
   return pre !== source && EXTRACTORS[language]?.reExportAsWritten?.(source) === true;
+}
+
+/**
+ * Whether the kernel stored a stand-in that the language's `preParse` wrote
+ * where the file writes something else (`readAsWritten`: a reserved word as a
+ * JSX name, #3498). The kernel reads the bytes it parsed, so the file is then
+ * the wasm extractor's, which reads it as written. Nearly every such file
+ * stores none: the renamed word is an attribute's name in a function's body.
+ */
+function storesStandIn(source: string, pre: string, language: Language, arena: Buffer): boolean {
+  if (pre === source) return false;
+  const extractor = EXTRACTORS[language];
+  return extractor?.standInStored?.(arena) === true;
 }
 
 /** Each re-export import node's signature, read from `source` by the node's span. */
@@ -199,6 +390,21 @@ const warned = new Set<string>();
  */
 let deferSlot: { filePath: string; source: string; language: Language; pre: string } | null = null;
 
+/**
+ * One-slot timeout memo, beside deferSlot: the LAST file whose native parse
+ * ran past its budget (`timeout:`, #3274). Its decoded-path retry answers
+ * from here instead of parsing again, and no file that times out takes the
+ * wasm path, which runs the same tree-sitter and would only spend the budget
+ * a second time.
+ */
+let timeoutSlot: { filePath: string; source: string; language: Language; budgetMs: number } | null = null;
+
+/** The budget a just-timed-out file ran past, if it matches. */
+function takeTimedOut(filePath: string, source: string, language: Language): number | null {
+  return timeoutSlot && timeoutSlot.filePath === filePath && timeoutSlot.source === source &&
+    timeoutSlot.language === language ? timeoutSlot.budgetMs : null;
+}
+
 /** The hoisted preParse output for a just-deferred file, if it matches. */
 export function takeDeferredPreParse(
   filePath: string,
@@ -238,18 +444,24 @@ export function tryKernelExtractRaw(
   source: string,
   language: Language
 ): KernelRawResult | null {
-  if (!kernelRoutes(language) || POST_PASSES[language]) return null;
+  if (!kernelRoutes(language) || POST_PASSES[language] || isDelphiForm(filePath, language)) return null;
   const kernel = getKernel();
   if (!kernel) return null;
   if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
+  if (takeTimedOut(filePath, source, language) !== null) return null; // already timed out
   const pre = preParsedSource(filePath, source, language);
   // Its signatures come from the source as written, which needs the decoded path.
   if (keepsReExportsAsWritten(source, pre, language)) return null;
+  const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    const buffers = kernel.extractFile(filePath, pre, language);
+    const buffers = kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
+    }
+    if (storesStandIn(source, pre, language, buffers.arena)) {
+      deferSlot = { filePath, source, language, pre };
+      return null;
     }
     const counts = {
       nodes: meta.readUInt32LE(LAYOUT_META.nodeCount),
@@ -269,6 +481,11 @@ export function tryKernelExtractRaw(
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes('defer:')) {
       deferSlot = { filePath, source, language, pre };
+      return null;
+    }
+    // The decoded path (extractFromSource) records the timeout from the slot.
+    if (message.startsWith('timeout:')) {
+      timeoutSlot = { filePath, source, language, budgetMs };
       return null;
     }
     if (!warned.has(language)) {
@@ -301,7 +518,7 @@ export function materializeKernelResult(
   );
   decoded.durationMs = result.durationMs;
   // References read beside the tables (a CommonJS `require`) ride on the transport.
-  if (result.unresolvedReferences.length > 0) decoded.unresolvedReferences.push(...result.unresolvedReferences);
+  if (result.unresolvedReferences.length > 0) pushAll(decoded.unresolvedReferences, result.unresolvedReferences);
   return decoded;
 }
 
@@ -317,19 +534,26 @@ export function tryKernelExtract(
   source: string,
   language: Language
 ): ExtractionResult | null {
-  if (!kernelRoutes(language)) return null;
+  if (!kernelRoutes(language) || isDelphiForm(filePath, language)) return null;
   const kernel = getKernel();
   if (!kernel) return null;
   if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
+  const timedOut = takeTimedOut(filePath, source, language);
+  if (timedOut !== null) return parseTimeoutResult(filePath, timedOut);
   const t0 = Date.now();
   const pre = preParsedSource(filePath, source, language);
+  const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    const buffers = kernel.extractFile(filePath, pre, language);
+    const buffers = kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
+    if (storesStandIn(source, pre, language, buffers.arena)) {
+      deferSlot = { filePath, source, language, pre };
+      return null;
+    }
     const result = decodeExtractBuffers(buffers, filePath, language);
     if (keepsReExportsAsWritten(source, pre, language)) restoreReExportSignatures(result, source);
     POST_PASSES[language]?.(result, source);
     // Read beside the tables, as TreeSitterExtractor does (a CommonJS `require`).
-    result.unresolvedReferences.push(...commonJsRequireRefs(filePath, source, language));
+    pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, source, language));
     result.durationMs = Date.now() - t0;
     return result;
   } catch (err) {
@@ -340,6 +564,12 @@ export function tryKernelExtract(
     if (message.includes('defer:')) {
       deferSlot = { filePath, source, language, pre };
       return null;
+    }
+    // A parse that ran past its budget is the file's result: the wasm path
+    // runs the same tree-sitter and would spend the budget again.
+    if (message.startsWith('timeout:')) {
+      timeoutSlot = { filePath, source, language, budgetMs };
+      return parseTimeoutResult(filePath, budgetMs);
     }
     if (!warned.has(language)) {
       warned.add(language);
