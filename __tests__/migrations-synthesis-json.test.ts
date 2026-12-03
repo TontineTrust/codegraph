@@ -223,17 +223,17 @@ describe('synthesis metadata JSON boundaries and migration', () => {
     expect(connection.getDb().prepare('SELECT * FROM unresolved_refs ORDER BY id').all()).toEqual(before);
   });
 
-  it('upgrades Haskell v16 with the upstream member index without losing fingerprints or references', () => {
+  it.each(['Haskell reconciliation fixture', 'Initial schema includes all migrations'])('restores the member index on a fork v16 database (%s)', description => {
     const raw = connection.getDb();
     raw.exec(`DROP INDEX idx_unresolved_failed_module_member;
       DELETE FROM schema_versions WHERE version >= 16;
-      INSERT INTO schema_versions(version, applied_at, description) VALUES (16, 0, 'Haskell reconciliation fixture');
       INSERT INTO files(path, content_hash, language, size, modified_at, indexed_at, haskell_topology_hash)
         VALUES ('Main.hs', 'content', 'haskell', 1, 0, 0, 'preserved-topology');`);
     queries.insertUnresolvedRef({ fromNodeId: 'a', referenceName: 'store.get', referenceKind: 'calls',
       line: 1, column: 0, filePath: 'a.ts', language: 'typescript' });
     raw.exec("UPDATE unresolved_refs SET status = 'failed', name_tail = 'module:store'");
     const before = raw.prepare('SELECT * FROM unresolved_refs ORDER BY id').all();
+    raw.prepare('INSERT INTO schema_versions(version, applied_at, description) VALUES (16, 0, ?)').run(description);
     connection.close();
 
     connection = DatabaseConnection.open(path.join(dir, 'test.db'));

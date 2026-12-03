@@ -46,7 +46,14 @@ export function indexedHashInput(size: number, content: () => string): string {
  * open itself. Throws what a failed open or read throws.
  */
 export function readSourceText(file: string, encoding: BufferEncoding = 'utf-8'): string | null {
-  return readBoundedSourceSync(file).bytes?.toString(encoding) ?? null;
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const stats = fs.fstatSync(fd);
+    if (!stats.isFile()) return null;
+    return readBoundedDescriptorSync(fd, stats, MAX_SOURCE_FILE_SIZE_BYTES).bytes?.toString(encoding) ?? null;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /** Source renderers omit files that can no longer be read within their budget. */
@@ -208,25 +215,29 @@ export function readBoundedSourceSync(file: string, limit = MAX_SOURCE_FILE_SIZE
   if (initial.size > limit) return { stats: initial, bytes: null };
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
-    let stats = fs.fstatSync(fd);
+    const stats = fs.fstatSync(fd);
     assertRegularFile(stats);
-    if (stats.size > limit) return { stats, bytes: null };
-    const chunks: Buffer[] = [];
-    let size = 0;
-    while (size <= limit) {
-      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, limit + 1 - size));
-      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, size);
-      if (!bytesRead) break;
-      chunks.push(chunk.subarray(0, bytesRead));
-      size += bytesRead;
-    }
-    stats = fs.fstatSync(fd);
-    if (size > limit || stats.size > limit) {
-      stats.size = Math.max(size, stats.size);
-      return { stats, bytes: null };
-    }
-    return { stats, bytes: Buffer.concat(chunks, size) };
+    return readBoundedDescriptorSync(fd, stats, limit);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function readBoundedDescriptorSync(fd: number, stats: fs.Stats, limit: number): BoundedSource {
+  if (stats.size > limit) return { stats, bytes: null };
+  const chunks: Buffer[] = [];
+  let size = 0;
+  while (size <= limit) {
+    const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, limit + 1 - size));
+    const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, size);
+    if (!bytesRead) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    size += bytesRead;
+  }
+  stats = fs.fstatSync(fd);
+  if (size > limit || stats.size > limit) {
+    stats.size = Math.max(size, stats.size);
+    return { stats, bytes: null };
+  }
+  return { stats, bytes: Buffer.concat(chunks, size) };
 }

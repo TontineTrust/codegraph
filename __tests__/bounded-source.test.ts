@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { readBoundedSource, readBoundedSourceSync, MAX_SOURCE_FILE_SIZE_BYTES as LIMIT } from '../src/file-limits';
+import { readSourceText, readBoundedSource, readBoundedSourceSync, MAX_SOURCE_FILE_SIZE_BYTES as LIMIT } from '../src/file-limits';
 
 // Pass-through wrappers, so a test can inject a file growing mid-read into the
 // exact calls file-limits.ts makes.
@@ -91,6 +91,7 @@ describe('bounded source reads (#1910)', () => {
   it('refuses a path that is not a regular file', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-bounded-'));
     dirs.push(dir);
+    expect(readSourceText(dir)).toBeNull();
     expect(() => readBoundedSourceSync(dir)).toThrow(/not a regular file/);
   });
 });

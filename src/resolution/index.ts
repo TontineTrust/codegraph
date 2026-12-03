@@ -65,7 +65,7 @@ import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
+import { readBoundedSourceSync, readSourceText, withoutLongRuns } from '../file-limits';
 
 /** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
 const NAMED_LOOKUPS_BEFORE_READ = 16;
@@ -996,11 +996,10 @@ export class ReferenceResolver {
 
   private fileContainsNow(filePath: string, needle: string): boolean {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
-    const fullPath = path.join(this.projectRoot, filePath);
+    const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
+    if (!fullPath) return false;
     try {
-      const stats = fs.statSync(fullPath);
-      if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return false;
-      return fs.readFileSync(fullPath).includes(needle);
+      return readBoundedSourceSync(fullPath).bytes?.includes(needle) ?? false;
     } catch {
       return false;
     }
@@ -1009,8 +1008,10 @@ export class ReferenceResolver {
   /** The text a walk over the indexed files reads: see ResolutionContext.scanFile. */
   private scanFile(filePath: string): string | null {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
+    const fullPath = lexicalPathWithinRoot(this.projectRoot, filePath);
+    if (!fullPath) return null;
     try {
-      const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
+      const source = readSourceText(fullPath, 'latin1');
       return source === null ? null : withoutLongRuns(source);
     } catch {
       return null;

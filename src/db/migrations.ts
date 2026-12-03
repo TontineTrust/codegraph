@@ -365,13 +365,20 @@ const migrations: Migration[] = [
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'object_members'").get()) {
         migrations.find((migration) => migration.version === 17)!.up(db);
       }
-      // Haskell v16 used the version for reconciliation, skipping upstream's
-      // member-reference index. Replay the idempotent DDL for either history.
-      migrations.find((migration) => migration.version === 16)!.up(db);
-      // Haskell v14 used the version for fingerprint reconciliation, skipping
-      // upstream's route-module tail rewrite. Replay that idempotent rewrite
-      // so indexes from either history can retry their parked route references.
-      migrations.find((migration) => migration.version === 14)!.up(db);
+      // At v14 and v16 the two histories used the same number for different
+      // migrations. A fresh fork index recorded only its version, but already
+      // had the Haskell column. Respect versions applied by an upstream writer.
+      const cols = db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>;
+      const hasFingerprint = cols.some((column) => column.name === 'haskell_topology_hash');
+      if (hasFingerprint) {
+        const forkVersion = db.prepare(`
+          SELECT 1 FROM schema_versions WHERE version = ?
+            AND (description LIKE '%Haskell%' OR description = 'Initial schema includes all migrations')
+        `);
+        for (const version of [14, 16]) {
+          if (forkVersion.get(version)) migrations.find((migration) => migration.version === version)!.up(db);
+        }
+      }
       // Haskell indexes at v12 used that version for topology fingerprints,
       // so they have not run upstream's v12 import-tail migration. Replay it
       // only when its indexes are missing; its DDL and tail rewrite are idempotent.
@@ -385,8 +392,7 @@ const migrations: Migration[] = [
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'synthesis_inputs'"
       ).get();
       if (!synthesisInputs) migrations.find((migration) => migration.version === 10)!.up(db);
-      const cols = db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>;
-      if (!cols.some((column) => column.name === 'haskell_topology_hash')) {
+      if (!hasFingerprint) {
         db.exec('ALTER TABLE files ADD COLUMN haskell_topology_hash TEXT');
       }
     },
