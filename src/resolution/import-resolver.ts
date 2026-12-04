@@ -7578,7 +7578,7 @@ function findExportedSymbolWalk(
               exportedName: want.exportedName,
               memberName: want.memberName,
               haskellParent: parent || (clearsParent || rex.haskellCollapsedParents ? undefined : want.haskellParent),
-              ...(inheritedParentAlternatives ? { haskellParentAlternatives: inheritedParentAlternatives } : {}),
+              haskellParentAlternatives: inheritedParentAlternatives,
               haskellNamespace: want.haskellNamespace,
               haskellAllows,
               haskellNameVariants: exportedNames,
