@@ -1,86 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { Node } from '../src/types';
-import type { ReExport, ResolutionContext } from '../src/resolution/types';
-import { clearImportResolverMemos, extractImportMappings, resolveViaImport } from '../src/resolution/import-resolver';
+import type { ReExport } from '../src/resolution/types';
+import { declaration as exportNode, createExportGraph as fixture, named, wildcard } from './haskell-export-fixture';
 
-const declaration = (module: string, name = 'wanted', owner = 'B', kind: Node['kind'] = 'field'): Node => ({
-  id: `${module}:${owner}:${name}:${kind}`, name,
-  qualifiedName: [module, owner, name].filter(Boolean).join('::'),
-  filePath: `${module}.hs`, kind, language: 'haskell', isExported: true,
-  startLine: 2, endLine: 2, startColumn: 0, endColumn: 1, updatedAt: 0,
-});
-const wildcard = (source: string, extra: Partial<Extract<ReExport, { kind: 'wildcard' }>> = {}): ReExport =>
-  ({ kind: 'wildcard', source, ...extra });
-const named = (source: string, exportedName = 'wanted', originalName = exportedName, parentExport?: string): ReExport =>
-  ({ kind: 'named', source, exportedName, originalName, ...(parentExport ? { parentExport } : {}) });
+const declaration = (module: string, name = 'wanted', owner = 'B', kind: Node['kind'] = 'field') =>
+  exportNode(module, name, owner, kind);
 const hidden = (source: string): ReExport => wildcard(source, { excludedParentExports: ['B'] });
 const selected = (source: string, parent = 'B'): ReExport => wildcard(source, { includedParentExports: [parent] });
-
-/** Public resolver entry points over an in-memory graph; never indexes a corpus. */
-function fixture(routes: Record<string, ReExport[]>, initial: Node[], options: { nodeLookup?: 'exact' | 'missing' | 'mismatched' } = {}) {
-  let values = [...initial];
-  const modules = new Set([...Object.keys(routes), ...initial.map(node => node.filePath.slice(0, -3))]);
-  for (const list of Object.values(routes)) for (const route of list) modules.add(route.source);
-  const sources = new Map([...modules].map(name => [`${name}.hs`, `module ${name} where`]));
-  const mappings = new Map([...modules].map(name => {
-    const file = `Consumer${name}.hs`, source = `module Consumer${name} where\nimport ${name}`;
-    sources.set(file, source);
-    return [file, extractImportMappings(file, source, 'haskell')] as const;
-  }));
-  const moduleNodes = [...sources.keys()].map(file => {
-    const name = file.slice(0, -3);
-    return { ...declaration(name, name, '', 'namespace'), id: `${name}:module`, qualifiedName: name };
-  });
-  let allNodes: Node[] = [];
-  let byFile = new Map<string, Node[]>(), byName = new Map<string, Node[]>(), byId = new Map<string, Node>();
-  const refresh = () => {
-    allNodes = [...values, ...moduleNodes];
-    byFile = new Map(); byName = new Map(); byId = new Map();
-    for (const node of allNodes) {
-      byId.set(node.id, node);
-      const file = byFile.get(node.filePath) ?? []; file.push(node); byFile.set(node.filePath, file);
-      const name = byName.get(node.name) ?? []; name.push(node); byName.set(node.name, name);
-    }
-  };
-  refresh();
-  let reads = 0;
-  const visits = new Map<string, number>(), nodeReads = new Map<string, number>();
-  const context: ResolutionContext = {
-    getNodesInFile: file => byFile.get(file) ?? [],
-    getNodesByName: name => byName.get(name) ?? [],
-    getNodesByQualifiedName: name => allNodes.filter(node => node.qualifiedName === name),
-    getNodesByKind: kind => allNodes.filter(node => node.kind === kind),
-    getNodesByLowerName: name => allNodes.filter(node => node.name.toLowerCase() === name),
-    fileExists: file => sources.has(file), readFile: file => sources.get(file) ?? null,
-    getProjectRoot: () => '/haskell-export-singleton-fixture', getAllFiles: () => [...sources.keys()],
-    getImportMappings: file => mappings.get(file) ?? [],
-    getReExports: file => {
-      if (++reads > 25_000) throw new Error('Fixture exceeded bounded resolver work');
-      visits.set(file, (visits.get(file) ?? 0) + 1);
-      return routes[file.slice(0, -3)] ?? [];
-    },
-  };
-  if (options.nodeLookup) context.getNodeById = id => {
-    nodeReads.set(id, (nodeReads.get(id) ?? 0) + 1);
-    const node = byId.get(id);
-    if (!node || options.nodeLookup === 'missing') return null;
-    return options.nodeLookup === 'mismatched'
-      ? { ...node, id: `wrong:${id}`, qualifiedName: 'Other::A::wanted' }
-      : node;
-  };
-  return {
-    resolve(module: string, name = 'wanted', namespace: 'type' | 'value' = 'value') {
-      return resolveViaImport({ fromNodeId: 'caller', referenceName: name,
-        referenceKind: namespace === 'value' ? 'calls' : 'type_of',
-        filePath: `Consumer${module}.hs`, language: 'haskell', line: 2, column: 0,
-      }, context)?.targetNodeId;
-    },
-    replaceNodes(nodes: Node[]) { values = [...nodes]; refresh(); },
-    clear: () => clearImportResolverMemos(context),
-    visits: (module: string) => visits.get(`${module}.hs`) ?? 0,
-    nodeReads: (id: string) => nodeReads.get(id) ?? 0,
-  };
-}
 
 describe('Haskell singleton export upper bounds', () => {
   it('requires an authorized exact witness at convergence and on later independent lookups', () => {

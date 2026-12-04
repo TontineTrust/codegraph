@@ -1,70 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import type { Node } from '../src/types';
-import type { ReExport, ResolutionContext } from '../src/resolution/types';
-import { clearImportResolverMemos, extractImportMappings, resolveViaImport } from '../src/resolution/import-resolver';
+import type { ReExport } from '../src/resolution/types';
+import { createExportGraph, declaration, named as namedExport, wildcard } from './haskell-export-fixture';
 
-const declaration = (module: string, name = 'wanted', owner = '', kind: Node['kind'] = 'function'): Node => ({
-  id: `${module}:${owner}:${name}:${kind}`, name,
-  qualifiedName: [module, owner, name].filter(Boolean).join('::'),
-  filePath: `${module}.hs`, kind, language: 'haskell', isExported: true,
-  startLine: 2, endLine: 2, startColumn: 0, endColumn: 1, updatedAt: 0,
-});
-const wildcard = (source: string, extra: Partial<Extract<ReExport, { kind: 'wildcard' }>> = {}): ReExport =>
-  ({ kind: 'wildcard', source, ...extra });
-const named = (source: string, originalName = 'wanted', parentExport?: string): ReExport =>
-  ({ kind: 'named', source, exportedName: 'wanted', originalName, ...(parentExport ? { parentExport } : {}) });
+const named = (source: string, originalName = 'wanted', parentExport?: string) =>
+  namedExport(source, 'wanted', originalName, parentExport);
 
-/** Pure resolver context: no parser, filesystem, SQLite or corpus indexing. */
-function fixture(routes: Record<string, ReExport[]>, initial: Node[]) {
-  const values = [...initial];
-  const modules = new Set(['Consumer', ...Object.keys(routes), ...initial.map(node => node.filePath.slice(0, -3))]);
-  for (const list of Object.values(routes)) for (const route of list) modules.add(route.source);
-  const sources = new Map([...modules].map(name => [`${name}.hs`, `module ${name} where\n${name === 'Consumer' ? 'import Facade' : ''}`]));
-  const moduleNodes = [...modules].map(name => ({
-    ...declaration(name, name, '', 'namespace'), id: `${name}:module`, qualifiedName: name,
-  }));
-  const mappings = extractImportMappings('Consumer.hs', sources.get('Consumer.hs')!, 'haskell');
-  let allNodes: Node[] = [];
-  let byFile = new Map<string, Node[]>(), byName = new Map<string, Node[]>();
-  const refresh = () => {
-    allNodes = [...values, ...moduleNodes];
-    byFile = new Map(); byName = new Map();
-    for (const node of allNodes) {
-      const file = byFile.get(node.filePath) ?? []; file.push(node); byFile.set(node.filePath, file);
-      const name = byName.get(node.name) ?? []; name.push(node); byName.set(node.name, name);
-    }
-  };
-  refresh();
-  const visits = new Map<string, number>();
-  let reads = 0;
-  const context: ResolutionContext = {
-    getNodesInFile: file => byFile.get(file) ?? [],
-    getNodesByName: name => byName.get(name) ?? [],
-    getNodesByQualifiedName: name => allNodes.filter(node => node.qualifiedName === name),
-    getNodesByKind: kind => allNodes.filter(node => node.kind === kind),
-    getNodesByLowerName: name => allNodes.filter(node => node.name.toLowerCase() === name),
-    fileExists: file => sources.has(file), readFile: file => sources.get(file) ?? null,
-    getProjectRoot: () => '/haskell-export-absence-fixture', getAllFiles: () => [...sources.keys()],
-    getImportMappings: file => file === 'Consumer.hs' ? mappings : [],
-    getReExports: file => {
-      reads++;
-      // A deterministic fixture safety guard, not a timing assertion.
-      if (reads > 25_000) throw new Error('Fixture exceeded bounded resolver work');
-      visits.set(file, (visits.get(file) ?? 0) + 1);
-      return routes[file.slice(0, -3)] ?? [];
-    },
-  };
+function fixture(routes: Record<string, ReExport[]>, nodes: Node[]) {
+  const graph = createExportGraph(routes, nodes, { consumerForModule: { Facade: 'Consumer' } });
   return {
-    resolve(name = 'wanted', namespace: 'type' | 'value' = 'value') {
-      return resolveViaImport({ fromNodeId: 'caller', referenceName: name,
-        referenceKind: namespace === 'value' ? 'calls' : 'type_of',
-        filePath: 'Consumer.hs', language: 'haskell', line: 2, column: 0,
-      }, context)?.targetNodeId;
-    },
-    visits: (module: string) => visits.get(`${module}.hs`) ?? 0,
-    reads: () => reads,
-    add(node: Node) { values.push(node); refresh(); },
-    clear: () => clearImportResolverMemos(context),
+    ...graph,
+    resolve: (name = 'wanted', namespace: 'type' | 'value' = 'value') => graph.resolve('Facade', name, namespace),
   };
 }
 
@@ -264,7 +210,7 @@ describe('Haskell export absence proofs', () => {
     const graph = fixture({ Facade: [wildcard('A0')], ...diamond(12, 'Origin') }, [target]);
     expect(graph.resolve()).toBe(target.id);
     expect(graph.resolve()).toBe(target.id);
-    graph.add(declaration('Origin'));
+    graph.replaceNodes([target, declaration('Origin')]);
     graph.clear();
     // The route arrays and module mapping did not change. A descendant node
     // update must still invalidate the ordinary file/exact-result indexes;
