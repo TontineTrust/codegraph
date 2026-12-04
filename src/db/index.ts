@@ -398,8 +398,8 @@ export class DatabaseConnection {
    * on it (#1034), and its leftmost column is `source`, so the source-keyed
    * reads resolution makes mid-window (supertype walks over
    * `implements`/`extends`) keep an index via its prefix — verified with
-   * EXPLAIN QUERY PLAN. Target-keyed and kind-keyed reads (traversal,
-   * synthesis) happen only after endBulkEdgeLoad().
+   * EXPLAIN QUERY PLAN. Haskell resolution also walks contains edges from
+   * child to parent, which needs the target/kind index during the load.
    */
   private static readonly BULK_EDGE_INDEX_NAMES = [
     'idx_edges_kind',
@@ -410,15 +410,16 @@ export class DatabaseConnection {
   ] as const;
 
   /**
-   * Enter bulk-edge-load mode: drop the non-unique edge indexes so the mass
+   * By default, drop the non-unique edge indexes so the mass
    * INSERT OR IGNORE stream pays one B-tree (the identity index) instead of
    * five — measured 2.8s → 1.1s inserting a 224k-edge resolution set, with
    * recreation costing ~0.3s. MUST be paired with endBulkEdgeLoad(); a crash
    * inside the window is healed on the next DatabaseConnection open (schema.sql
    * re-applies CREATE INDEX IF NOT EXISTS).
    */
-  beginBulkEdgeLoad(): void {
+  beginBulkEdgeLoad(options: { keepTargetIndex?: boolean } = {}): void {
     for (const idx of DatabaseConnection.BULK_EDGE_INDEX_NAMES) {
+      if (options.keepTargetIndex && idx === 'idx_edges_target_kind') continue;
       this.db.exec(`DROP INDEX IF EXISTS ${idx}`);
     }
   }

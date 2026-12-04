@@ -10,7 +10,7 @@ import { referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './referen
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 17;
+export const CURRENT_SCHEMA_VERSION = 18;
 
 /**
  * Migration definition
@@ -353,6 +353,47 @@ const migrations: Migration[] = [
         `);
       } catch {
         // No FTS5 in this build.
+      }
+    },
+  },
+  {
+    version: 18,
+    description:
+      'Reconcile Haskell fingerprints and upstream synthesis and import-retry migrations',
+    up: (db) => {
+      // Fork v17 predates upstream's object member tables.
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'object_members'").get()) {
+        migrations.find((migration) => migration.version === 17)!.up(db);
+      }
+      // At v14 and v16 the two histories used the same number for different
+      // migrations. A fresh fork index recorded only its version, but already
+      // had the Haskell column. Respect versions applied by an upstream writer.
+      const cols = db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>;
+      const hasFingerprint = cols.some((column) => column.name === 'haskell_topology_hash');
+      if (hasFingerprint) {
+        const forkVersion = db.prepare(`
+          SELECT 1 FROM schema_versions WHERE version = ?
+            AND (description LIKE '%Haskell%' OR description = 'Initial schema includes all migrations')
+        `);
+        for (const version of [14, 16]) {
+          if (forkVersion.get(version)) migrations.find((migration) => migration.version === version)!.up(db);
+        }
+      }
+      // Haskell indexes at v12 used that version for topology fingerprints,
+      // so they have not run upstream's v12 import-tail migration. Replay it
+      // only when its indexes are missing; its DDL and tail rewrite are idempotent.
+      const failedImportIndexes = db.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_unresolved_failed_import_tail', 'idx_unresolved_failed_import_name')"
+      ).all();
+      if (failedImportIndexes.length < 2) migrations.find((migration) => migration.version === 12)!.up(db);
+      // The Haskell branch also used v10, for topology fingerprints. Its
+      // existing indexes have not run upstream's v10 synthesis migration.
+      const synthesisInputs = db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'synthesis_inputs'"
+      ).get();
+      if (!synthesisInputs) migrations.find((migration) => migration.version === 10)!.up(db);
+      if (!hasFingerprint) {
+        db.exec('ALTER TABLE files ADD COLUMN haskell_topology_hash TEXT');
       }
     },
   },

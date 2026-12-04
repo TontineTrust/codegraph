@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
-import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
+import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport, HaskellParentChildRestriction } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
 import { extractLocalExportAliases } from './alias-binding';
@@ -49,6 +49,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
+import { LRUCache } from './lru-cache';
 
 /**
  * Extension resolution order by language
@@ -89,6 +90,7 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   ruby: ['.rb'],
   objc: ['.h', '.m', '.mm'],
   nix: ['.nix', '/default.nix'],
+  haskell: ['.hs'],
 };
 
 export function isNixPathImportRef(ref: UnresolvedRef): boolean {
@@ -108,8 +110,258 @@ export function isNixPathImportRef(ref: UnresolvedRef): boolean {
 // given a stable file set + node table, which is exactly the window between
 // ReferenceResolver.clearCaches() calls — clearImportResolverMemos() is invoked
 // there, so the staleness discipline matches the resolver's own caches.
-const importPathMemos = new WeakMap<ResolutionContext, Map<string, string | null>>();
-const exportedSymbolMemos = new WeakMap<ResolutionContext, Map<string, Node | undefined>>();
+// Keep each already-hashed specifier/file string as a structural key. Building
+// one composite key per re-export hop dominated Haskell facade resolution.
+const importPathMemos = new WeakMap<
+  ResolutionContext,
+  Map<Language, Map<string, Map<string, string | null>>>
+>();
+/** Internal-only result: unlike `undefined` (not found), ambiguity must survive recursion. */
+const HASKELL_EXPORT_AMBIGUOUS = Symbol('haskell-export-ambiguous');
+type ExportedSymbolWalkResult = Node | typeof HASKELL_EXPORT_AMBIGUOUS | undefined;
+const exportedSymbolMemos = new WeakMap<
+  ResolutionContext,
+  Map<string, ExportedSymbolWalkResult>
+>();
+/** A singleton is a completed candidate upper bound, never a resolved target.
+ * UNKNOWN only disables the optimization. Keep these separate from absences. */
+const HASKELL_EXPORT_BOUND_UNKNOWN = Symbol('haskell-export-bound-unknown');
+type HaskellExportBound = string | typeof HASKELL_EXPORT_BOUND_UNKNOWN;
+/** Limit retained key lengths as well as entry count; oversized states fall
+ * back to the exact walk without entering any auxiliary cache or worklist. */
+const HASKELL_ABSENCE_MAX_KEY_LENGTH = 4_096;
+const HASKELL_WILDCARD_TARGET_MEMO_LIMIT = 50_000;
+const haskellLocalConflictMemos = new WeakMap<ResolutionContext, LRUCache<string, boolean>>();
+type HaskellWildcardTargets = { targetIds: string[]; ambiguous: boolean };
+const haskellWildcardTargetMemos = new WeakMap<
+  ResolutionContext,
+  LRUCache<string, HaskellWildcardTargets>
+>();
+const HASKELL_ORIGIN_MEMO_LIMIT = 50_000;
+interface HaskellOriginMemo {
+  results: LRUCache<string, boolean>;
+  policyIds: WeakMap<object, number>;
+  nextPolicyId: number;
+}
+const haskellOriginMemos = new WeakMap<ResolutionContext, HaskellOriginMemo>();
+
+type NamedReExport = Extract<ReExport, { kind: 'named' }>;
+type HaskellNamedRoute = { route: NamedReExport; parents?: readonly string[] };
+type WildcardReExport = Extract<ReExport, { kind: 'wildcard' }>;
+type HaskellVisibilityRoute = ImportMapping | WildcardReExport;
+interface HaskellChildParentIndex {
+  any: readonly string[];
+  type: readonly string[];
+  value: readonly string[];
+}
+interface HaskellVisibilityIndex {
+  includedNames?: ReadonlySet<string>;
+  excludedNames?: ReadonlySet<string>;
+  typeOnlyNames?: ReadonlySet<string>;
+  valueOnlyNames?: ReadonlySet<string>;
+  hasAllowList: boolean;
+  restrictsNode: boolean;
+  includedParents: readonly string[];
+  childParents: ReadonlyMap<string, HaskellChildParentIndex>;
+}
+
+/**
+ * Compile immutable route metadata, never a recursive walk's answer. Weak
+ * ownership follows the bounded import/re-export LRUs: replacement routes
+ * after cache invalidation receive a fresh index. Parent lists retain their
+ * original order, with wide parents stored once rather than copied per child.
+ */
+const haskellVisibilityIndexes = new WeakMap<HaskellVisibilityRoute, HaskellVisibilityIndex>();
+
+function getHaskellVisibilityIndex(route: HaskellVisibilityRoute): HaskellVisibilityIndex {
+  const cached = haskellVisibilityIndexes.get(route);
+  if (cached) return cached;
+
+  const includedParents = new Set(route.includedParentExports);
+  const childParentSets = new Map<string, {
+    any: Set<string>; type: Set<string>; value: Set<string>;
+  }>();
+  for (const child of route.includedParentChildren ?? []) {
+    // The wide-parent prefix already admits this parent in every namespace.
+    if (includedParents.has(child.parent)) continue;
+    let parents = childParentSets.get(child.child);
+    if (!parents) {
+      parents = { any: new Set(), type: new Set(), value: new Set() };
+      childParentSets.set(child.child, parents);
+    }
+    parents.any.add(child.parent);
+    if (haskellChildAllowsNamespace(child, 'type')) parents.type.add(child.parent);
+    if (haskellChildAllowsNamespace(child, 'value')) parents.value.add(child.parent);
+  }
+  const childParents = new Map<string, HaskellChildParentIndex>();
+  for (const [child, parents] of childParentSets) {
+    childParents.set(child, {
+      any: [...parents.any], type: [...parents.type], value: [...parents.value],
+    });
+  }
+  const nameSet = (names: string[] | undefined): ReadonlySet<string> | undefined =>
+    names?.length ? new Set(names) : undefined;
+  // An explicitly empty allow-list rejects every name; an absent one does not.
+  const hasAllowList = route.includedNames !== undefined
+    || route.includedParentExports !== undefined
+    || route.includedParentChildren !== undefined;
+  const index: HaskellVisibilityIndex = {
+    includedNames: nameSet(route.includedNames),
+    excludedNames: nameSet(route.excludedNames),
+    typeOnlyNames: nameSet(route.haskellTypeOnlyNames),
+    valueOnlyNames: nameSet(route.haskellValueOnlyNames),
+    hasAllowList,
+    restrictsNode: hasAllowList
+      || (route.excludedNames?.length ?? 0) > 0
+      || (route.excludedParentExports?.length ?? 0) > 0
+      || (route.excludedParentChildren?.length ?? 0) > 0,
+    includedParents: [...includedParents],
+    childParents,
+  };
+  haskellVisibilityIndexes.set(route, index);
+  return index;
+}
+
+function haskellRestrictedParents(
+  index: HaskellVisibilityIndex,
+  name: string,
+  namespace: 'type' | 'value' | undefined,
+): readonly string[] {
+  const children = index.childParents.get(name)?.[namespace ?? 'any'];
+  if (!children?.length) return index.includedParents;
+  if (index.includedParents.length === 0) return children;
+  return [...index.includedParents, ...children];
+}
+
+/**
+ * Haskell explicit import lists can contain thousands of per-name mappings.
+ * Index each cached list once so combining explicit and wildcard candidates
+ * does not rescan the full list for every call site. The weak key follows the
+ * resolver's bounded import-mapping LRU, just like the re-export index below.
+ */
+const haskellImportRouteIndexes = new WeakMap<ImportMapping[], {
+  bySource: Map<string, ImportMapping[]>;
+  namespacesByLocalName: Map<string, ImportMapping[]>;
+  explicitByLocalName: Map<string, ImportMapping[]>;
+  wildcards: ImportMapping[];
+}>();
+
+function getHaskellImportRouteIndex(imports: ImportMapping[]): {
+  bySource: Map<string, ImportMapping[]>;
+  namespacesByLocalName: Map<string, ImportMapping[]>;
+  explicitByLocalName: Map<string, ImportMapping[]>;
+  wildcards: ImportMapping[];
+} {
+  const cached = haskellImportRouteIndexes.get(imports);
+  if (cached) return cached;
+  const index = {
+    bySource: new Map<string, ImportMapping[]>(),
+    namespacesByLocalName: new Map<string, ImportMapping[]>(),
+    explicitByLocalName: new Map<string, ImportMapping[]>(),
+    wildcards: [] as ImportMapping[],
+  };
+  const add = (map: Map<string, ImportMapping[]>, key: string, value: ImportMapping): void => {
+    const bucket = map.get(key) ?? [];
+    bucket.push(value);
+    map.set(key, bucket);
+  };
+  for (const imp of imports) {
+    add(index.bySource, imp.source, imp);
+    if (imp.isNamespace) {
+      add(index.namespacesByLocalName, imp.localName, imp);
+    } else if (imp.localName === '*') {
+      index.wildcards.push(imp);
+    } else {
+      add(index.explicitByLocalName, imp.localName, imp);
+    }
+  }
+  haskellImportRouteIndexes.set(imports, index);
+  return index;
+}
+
+/**
+ * Re-export lists can be large in Haskell compatibility facades: every name
+ * in an explicit module header may conservatively have a route through every
+ * unrestricted import. Index each cached list once so an exported-symbol
+ * lookup visits only routes for the requested name plus true wildcards,
+ * instead of rescanning tens of thousands of unrelated named routes twice.
+ *
+ * The array itself is the weak key. This preserves the resolver's bounded LRU
+ * ownership: once a re-export list is evicted, this derived index can be
+ * collected with it and cannot become stale across sync/cache invalidation.
+ */
+const reExportRouteIndexes = new WeakMap<ReExport[], {
+  namedByExportedName: Map<string, NamedReExport[]>;
+  haskellNamedByExportedName?: Map<string, HaskellNamedRoute[]>;
+  wildcards: WildcardReExport[];
+}>();
+
+function getReExportRouteIndex(reExports: ReExport[]): {
+  namedByExportedName: Map<string, NamedReExport[]>;
+  haskellNamedByExportedName?: Map<string, HaskellNamedRoute[]>;
+  wildcards: WildcardReExport[];
+} {
+  const cached = reExportRouteIndexes.get(reExports);
+  if (cached) return cached;
+
+  const index = {
+    namedByExportedName: new Map<string, NamedReExport[]>(),
+    wildcards: [] as WildcardReExport[],
+  };
+  for (const reExport of reExports) {
+    if (reExport.kind === 'wildcard') {
+      index.wildcards.push(reExport);
+      continue;
+    }
+    if (reExport.kind !== 'named') continue;
+    const named = index.namedByExportedName.get(reExport.exportedName) ?? [];
+    named.push(reExport);
+    index.namedByExportedName.set(reExport.exportedName, named);
+  }
+  reExportRouteIndexes.set(reExports, index);
+  return index;
+}
+
+/**
+ * Parent-qualified named routes for one imported child differ only in which
+ * owner is accepted at the next hop. Share that walk using an OR of owners;
+ * leave the original routes intact for canonical-origin proofs. This stores
+ * route metadata only, never a recursive answer or traversal budget.
+ */
+function getHaskellNamedRoutes(
+  index: ReturnType<typeof getReExportRouteIndex>,
+  name: string,
+): readonly HaskellNamedRoute[] {
+  const named = index.namedByExportedName.get(name);
+  if (!named?.length) return [];
+  let byName = index.haskellNamedByExportedName;
+  if (!byName) index.haskellNamedByExportedName = byName = new Map();
+  const cached = byName.get(name);
+  if (cached) return cached;
+  const routes: HaskellNamedRoute[] = [];
+  const groups = new Map<string, { item: { route: NamedReExport; parents: string[] }; seen: Set<string> }>();
+  for (const route of named) {
+    if (!route.parentExport) {
+      routes.push({ route });
+      continue;
+    }
+    const key = JSON.stringify([
+      route.source, route.packageQualifier, route.exportedName, route.originalName,
+      route.haskellTypeOnly === true, route.haskellValueOnly === true, route.haskellVerifyExportParent === true,
+    ]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { item: { route, parents: [route.parentExport] }, seen: new Set([route.parentExport]) };
+      groups.set(key, group);
+      routes.push(group.item);
+    } else if (!group.seen.has(route.parentExport)) {
+      group.seen.add(route.parentExport);
+      group.item.parents.push(route.parentExport);
+    }
+  }
+  byName.set(name, routes);
+  return routes;
+}
 
 /**
  * Per-file index of exported symbols, replacing repeated linear `.find`s over
@@ -127,6 +379,13 @@ const exportedSymbolMemos = new WeakMap<ResolutionContext, Map<string, Node | un
 interface FileExportIndex {
   /** Exported declarations by name. Read through {@link exportedByName}. */
   byName: Map<string, Node>;
+  /**
+   * All exported nodes per name (not just the first). Only the Haskell
+   * ambiguity check needs this multi-candidate view, so it is built lazily
+   * by exportedNodesByName instead of eagerly for every indexed file.
+   */
+  allByName?: Map<string, Node[]>;
+  haskellWildcardLookups?: WeakMap<WildcardReExport[], HaskellWildcardLookup>;
   defaultComponent: Node | undefined;
   defaultFnClass: Node | undefined;
   /**
@@ -285,6 +544,13 @@ function statedDefaultExport(filePath: string, idx: FileExportIndex, context: Re
 const fileExportIndexes = new WeakMap<ResolutionContext, Map<string, FileExportIndex>>();
 
 /**
+ * Haskell imports name modules rather than filesystem paths. Cabal can map a
+ * module to any source directory, so derive the map from the namespace nodes
+ * emitted for `module Foo.Bar where` headers instead of guessing `Foo/Bar.hs`.
+ */
+const haskellModuleIndexes = new WeakMap<ResolutionContext, Map<string, string[]>>();
+
+/**
  * `module.exports = …` (also `exports = module.exports = …`): the name it
  * binds (`createApplication`, `function name(`, `class Name`) or the module
  * it forwards (`require('./lib/express')`), or null.
@@ -344,6 +610,29 @@ function moduleBindingsFirst(filePath: string, nodes: Node[]): Node[] {
   if (!JS_FAMILY_FILE.test(filePath)) return nodes;
   const own = nodes.filter((n) => n.qualifiedName === n.name);
   return own.length === nodes.length ? nodes : [...own, ...nodes.filter((n) => n.qualifiedName !== n.name)];
+}
+
+/**
+ * The lazy multi-candidate view behind FileExportIndex.allByName: every
+ * exported node per name, in the file's node order. Built at most once per
+ * file per context and only when a Haskell ambiguity check asks for it.
+ */
+function exportedNodesByName(
+  exportIndex: FileExportIndex,
+  filePath: string,
+  context: ResolutionContext,
+): Map<string, Node[]> {
+  if (!exportIndex.allByName) {
+    const allByName = new Map<string, Node[]>();
+    const exported = context.getExportedNodesInFile?.(filePath) ?? context.getNodesInFile(filePath).filter((n) => n.isExported);
+    for (const n of exported) {
+      const named = allByName.get(n.name) ?? [];
+      named.push(n);
+      allByName.set(n.name, named);
+    }
+    exportIndex.allByName = allByName;
+  }
+  return exportIndex.allByName;
 }
 
 /** The file's nodes named `name`, in `getNodesInFile` order. */
@@ -424,7 +713,11 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   importPathMemos.delete(context);
   cppIncludeSearches.delete(context);
   exportedSymbolMemos.delete(context);
+  haskellWildcardTargetMemos.delete(context);
+  haskellLocalConflictMemos.delete(context);
+  haskellOriginMemos.delete(context);
   fileExportIndexes.delete(context);
+  haskellModuleIndexes.delete(context);
   luaFileBasenameIndexes.delete(context);
   cobolCopybookIndexes.delete(context);
   PROJECT_FOLDER_SUFFIXES.delete(context);
@@ -438,16 +731,25 @@ export function resolveImportPath(
   language: Language,
   context: ResolutionContext
 ): string | null {
-  let memo = importPathMemos.get(context);
+  let languages = importPathMemos.get(context);
+  if (!languages) {
+    languages = new Map();
+    importPathMemos.set(context, languages);
+  }
+  let files = languages.get(language);
+  if (!files) {
+    files = new Map();
+    languages.set(language, files);
+  }
+  let memo = files.get(fromFile);
   if (!memo) {
     memo = new Map();
-    importPathMemos.set(context, memo);
+    files.set(fromFile, memo);
   }
-  const key = `${language}\0${fromFile}\0${importPath}`;
-  const hit = memo.get(key);
-  if (hit !== undefined || memo.has(key)) return hit ?? null;
+  const hit = memo.get(importPath);
+  if (hit !== undefined) return hit;
   const resolved = resolveImportPathUncached(importPath, fromFile, language, context);
-  memo.set(key, resolved);
+  memo.set(importPath, resolved);
   return resolved;
 }
 
@@ -463,6 +765,13 @@ function resolveImportPathUncached(
   // misclassified as an external package.
   if (language === 'cobol') {
     return resolveCobolCopybook(importPath, fromFile, context);
+  }
+
+  // Haskell's `import Foo.Bar` is a compiler module name, not an npm-style
+  // bare package and not necessarily a path relative to the importing file.
+  // Resolve it from indexed module headers before the external-import gate.
+  if (language === 'haskell') {
+    return resolveHaskellModule(importPath, fromFile, context);
   }
 
   // Skip external/npm packages — but pass the context so the
@@ -500,6 +809,72 @@ function resolveImportPathUncached(
   }
 
   return null;
+}
+
+function resolveHaskellModule(
+  moduleName: string,
+  fromFile: string,
+  context: ResolutionContext
+): string | null {
+  let index = haskellModuleIndexes.get(context);
+  if (!index) {
+    index = new Map();
+    for (const namespace of context.getNodesByKind('namespace')) {
+      if (namespace.language !== 'haskell') continue;
+      const paths = index.get(namespace.name);
+      if (paths) {
+        if (!paths.includes(namespace.filePath)) paths.push(namespace.filePath);
+      } else {
+        index.set(namespace.name, [namespace.filePath]);
+      }
+    }
+    haskellModuleIndexes.set(context, index);
+  }
+
+  const candidates = index.get(moduleName);
+  if (!candidates || candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0]!;
+
+  // A module header can be duplicated accidentally or across Cabal components.
+  // Prefer the conventional exact `Foo/Bar.hs` suffix before proximity: this
+  // disambiguates a real-world `CompositeAsset.hs` typo from the exposed
+  // `CompositeAssets.hs` module. Never let SQLite insertion order break a tie.
+  const expectedSuffix = `${moduleName.replace(/\./g, '/')}.hs`;
+  const suffixMatches = candidates.filter((candidate) => {
+    const normalized = candidate.replace(/\\/g, '/');
+    return normalized === expectedSuffix || normalized.endsWith(`/${expectedSuffix}`);
+  });
+  const pool = suffixMatches.length > 0 ? suffixMatches : candidates;
+
+  // Monorepos can contain the same module name in several Cabal components
+  // (especially Main/Spec). Prefer the source tree closest to the importer.
+  const fromParts = fromFile.replace(/\\/g, '/').split('/').slice(0, -1);
+  const sharedPrefix = (candidate: string): number => {
+    const parts = candidate.replace(/\\/g, '/').split('/').slice(0, -1);
+    let shared = 0;
+    while (
+      shared < fromParts.length &&
+      shared < parts.length &&
+      fromParts[shared] === parts[shared]
+    ) {
+      shared++;
+    }
+    return shared;
+  };
+  let best: string | null = null;
+  let bestScore = -1;
+  let tied = false;
+  for (const candidate of pool) {
+    const score = sharedPrefix(candidate);
+    if (score > bestScore) {
+      best = candidate;
+      bestScore = score;
+      tied = false;
+    } else if (score === bestScore) {
+      tied = true;
+    }
+  }
+  return tied ? null : best;
 }
 
 /**
@@ -2333,6 +2708,8 @@ export function extractImportMappings(
     return extractPHPImports(content);
   } else if (language === 'c' || language === 'cpp') {
     return extractCppImports(content);
+  } else if (language === 'haskell') {
+    return extractHaskellImports(content);
   }
 
   return [];
@@ -2838,6 +3215,769 @@ function extractCppImports(content: string): ImportMapping[] {
 }
 
 /**
+ * Extract Haskell module imports, including both GHC spellings of qualified
+ * imports (`import qualified M as X` and `import M qualified as X`). A module
+ * mapping is always emitted for qualified uses; unqualified imports also emit
+ * either their explicit import-list symbols or a wildcard binding.
+ */
+interface HaskellImportItem {
+  name: string;
+  children: '*' | HaskellImportChild[] | null;
+  typeOnly?: true;
+  valueOnly?: true;
+}
+
+interface HaskellImportChild {
+  name: string;
+  typeOnly?: true;
+  valueOnly?: true;
+}
+
+// Haskell identifiers are Unicode-aware: a variable/quasiquoter starts with a
+// lower-case Unicode letter (or `_`), while a constructor/module segment starts
+// with an upper-case or title-case letter. Keep these fragments centralized so
+// import lists, module headers, qualified references, and re-exports cannot
+// silently disagree on names such as `sommé` or `Éclair.Opérateurs`.
+export const HASKELL_ID_CONTINUE_SOURCE = String.raw`[\p{L}\p{Mn}\p{N}_']`;
+export const HASKELL_VARID_SOURCE = String.raw`(?:[\p{Ll}\p{Lo}_]${HASKELL_ID_CONTINUE_SOURCE}*#*)`;
+export const HASKELL_CONID_SOURCE = String.raw`(?:[\p{Lu}\p{Lt}]${HASKELL_ID_CONTINUE_SOURCE}*)`;
+const HASKELL_IDENTIFIER_SOURCE = String.raw`(?:[\p{Ll}\p{Lo}\p{Lu}\p{Lt}_]${HASKELL_ID_CONTINUE_SOURCE}*#*)`;
+const HASKELL_MODULE_NAME_SOURCE = String.raw`${HASKELL_CONID_SOURCE}(?:\.${HASKELL_CONID_SOURCE})*`;
+const HASKELL_IDENTIFIER_RE = new RegExp(`^${HASKELL_IDENTIFIER_SOURCE}$`, 'u');
+const HASKELL_CONID_START_RE = /^[\p{Lu}\p{Lt}]/u;
+const HASKELL_VARID_START_RE = /^[\p{Ll}\p{Lo}_]/u;
+const HASKELL_ASCII_SYMBOL_CHAR_RE = /^[-!#$%&*+.\/<=>?@\\^|~:]$/;
+const HASKELL_UNICODE_SYMBOL_OR_PUNCTUATION_RE = /^[\p{S}\p{P}]$/u;
+const HASKELL_SYMBOL_FORBIDDEN = new Set(['(', ')', '[', ']', '{', '}', ',', ';', '`', '_', '"', "'"]);
+
+function isHaskellSymbolChar(value: string): boolean {
+  return HASKELL_ASCII_SYMBOL_CHAR_RE.test(value)
+    || (!HASKELL_SYMBOL_FORBIDDEN.has(value)
+      && HASKELL_UNICODE_SYMBOL_OR_PUNCTUATION_RE.test(value));
+}
+
+/** Mask Haskell non-code spans while preserving byte offsets and newlines. */
+function stripHaskellComments(content: string): string {
+  let out = '';
+  let depth = 0;
+  let lineComment = false;
+  let inString = false;
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i]!;
+    const next = content[i + 1];
+    if (lineComment) {
+      if (ch === '\n') {
+        lineComment = false;
+        out += '\n';
+      } else {
+        out += ' ';
+      }
+      continue;
+    }
+    if (depth > 0) {
+      if (ch === '{' && next === '-') {
+        depth++;
+        out += '  ';
+        i++;
+      } else if (ch === '-' && next === '}') {
+        depth--;
+        out += '  ';
+        i++;
+      } else {
+        out += ch === '\n' ? '\n' : ' ';
+      }
+      continue;
+    }
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && next !== undefined) {
+        out += next;
+        i++;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      // A character literal such as `'"'` must consume its embedded quote;
+      // otherwise the double quote would incorrectly leave this scanner in a
+      // string until EOF and expose later comment/quasiquote bodies as code.
+      // Require a same-line closing apostrophe so Template Haskell name quotes
+      // (`'name`) and apostrophes in identifiers are left untouched.
+      let end = -1;
+      const valueStart = i + 1;
+      const firstValue = content[valueStart];
+      if (firstValue === '\\') {
+        // Escapes can be named/numeric (`\NUL`, `\x41`, ...). The opening
+        // backslash is unambiguous, so find its same-line closing quote after
+        // consuming at least the escaped discriminator.
+        let cursor = valueStart + 2;
+        while (cursor < content.length && content[cursor] !== '\n' && content[cursor] !== '\r') {
+          if (content[cursor] === "'") {
+            end = cursor + 1;
+            break;
+          }
+          cursor++;
+        }
+      } else if (
+        firstValue !== undefined
+        && firstValue !== "'"
+        && firstValue !== '\n'
+        && firstValue !== '\r'
+        && content[i + 2] === "'"
+      ) {
+        // A non-escape character literal contains exactly one character.
+        end = i + 3;
+      }
+      if (end >= 0) {
+        out += ' '.repeat(end - i);
+        i = end - 1;
+      } else {
+        out += ch;
+      }
+    } else if (ch === '"') {
+      if (content.startsWith('"""', i)) {
+        // GHC MultilineStrings may contain source-looking lines. They are one
+        // literal, including after a qualified `M."""` opener, so hide the
+        // whole span from the line-oriented import/header parser. A backslash
+        // consumes the following character; therefore `\"""` cannot close it.
+        let end = i + 3;
+        while (end < content.length) {
+          if (content[end] === '\\' && end + 1 < content.length) {
+            end += 2;
+            continue;
+          }
+          if (content.startsWith('"""', end)) {
+            end += 3;
+            break;
+          }
+          end++;
+        }
+        for (let cursor = i; cursor < end; cursor++) {
+          const value = content[cursor]!;
+          out += value === '\n' || value === '\r' ? value : ' ';
+        }
+        i = end - 1;
+      } else {
+        inString = true;
+        out += ch;
+      }
+    } else if (ch === '[') {
+      // A quasiquoter is a lower-case variable, optionally module-qualified.
+      // Its body is arbitrary text and terminates at the first `|]` with no
+      // escaping. Require that closer up front so a list-comprehension prefix
+      // such as `[value|...` cannot mask the remainder of a malformed file.
+      const opener = content.slice(i).match(new RegExp(
+        `^\\[(?:${HASKELL_CONID_SOURCE}\\.)*${HASKELL_VARID_SOURCE}\\|`,
+        'u',
+      ))?.[0];
+      // Template Haskell's reserved bracket forms are parsed Haskell, not raw
+      // quasiquote bodies: a `|]` inside their string/comment is not the close.
+      const userQuasiquote = opener && !/^\[(?:e|t|d|p)\|$/.test(opener)
+        ? opener
+        : undefined;
+      const close = userQuasiquote
+        ? content.indexOf('|]', i + userQuasiquote.length)
+        : -1;
+      if (userQuasiquote && close >= 0) {
+        const end = close + 2;
+        for (let cursor = i; cursor < end; cursor++) {
+          const value = content[cursor]!;
+          out += value === '\n' || value === '\r' ? value : ' ';
+        }
+        i = end - 1;
+      } else {
+        out += ch;
+      }
+    } else if (ch === '-' && next === '-') {
+      // Inspect and consume the complete run once. Leaving an operator's
+      // dashes to later iterations rescans every suffix and makes a legal
+      // long `-----+` token quadratic before the bounded parser runs.
+      let afterDashes = i + 2;
+      while (content[afterDashes] === '-') afterDashes++;
+      if (isHaskellSymbolChar(content[afterDashes] ?? '')) {
+        out += content.slice(i, afterDashes);
+      } else {
+        // `--- Haddock` is a comment, whereas `-->` and `---+` are operators.
+        lineComment = true;
+        out += ' '.repeat(afterDashes - i);
+      }
+      i = afterDashes - 1;
+    } else if (ch === '{' && next === '-') {
+      depth = 1;
+      out += '  ';
+      i++;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function hasWholeOuterParens(candidate: string): boolean {
+  if (!candidate.startsWith('(') || !candidate.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < candidate.length; i++) {
+    if (candidate[i] === '(') depth++;
+    else if (candidate[i] === ')') depth--;
+    if (depth === 0 && i < candidate.length - 1) return false;
+    if (depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+function unwrapWholeParens(value: string): string {
+  const trimmed = value.trim();
+  // Validate once. Removing balanced outer pairs cannot repair malformed
+  // parentheses, so preserve the original trimmed spelling in that case.
+  if (!hasWholeOuterParens(trimmed)) return trimmed;
+
+  let contentStart = 0;
+  let leadingDepth = 0;
+  while (contentStart < trimmed.length) {
+    const char = trimmed[contentStart]!;
+    if (char === '(') leadingDepth++;
+    else if (char.trim() !== '') break;
+    contentStart++;
+  }
+  let contentEnd = trimmed.length;
+  let trailingDepth = 0;
+  while (contentEnd > contentStart) {
+    const char = trimmed[contentEnd - 1]!;
+    if (char === ')') trailingDepth++;
+    else if (char.trim() !== '') break;
+    contentEnd--;
+  }
+
+  // The shallowest point between the leading opens and trailing closes is
+  // the number of wrappers common to the whole expression. For example,
+  // ((foo)(bar)) has two leading opens but only one enclosing pair. This
+  // scan avoids rechecking the entire remaining string for every wrapper.
+  let layers = Math.min(leadingDepth, trailingDepth);
+  let depth = leadingDepth;
+  for (let i = contentStart; i < contentEnd; i++) {
+    if (trimmed[i] === '(') depth++;
+    else if (trimmed[i] === ')') depth--;
+    layers = Math.min(layers, depth);
+  }
+
+  let start = 0;
+  let end = trimmed.length;
+  for (let layer = 0; layer < layers; layer++) {
+    while (trimmed[start] !== '(') start++;
+    while (trimmed[end - 1] !== ')') end--;
+    start++;
+    end--;
+  }
+  return trimmed.slice(start, end).trim();
+}
+
+function canonicalHaskellQualifiedMember(member: string): string {
+  const bare = unwrapWholeParens(member);
+  if (HASKELL_IDENTIFIER_RE.test(bare)) return bare;
+  return [...bare].every(isHaskellSymbolChar) ? `(${bare})` : bare;
+}
+
+/**
+ * Canonical spelling used by the Haskell resolver. Tree-sitter can surface a
+ * prefix-qualified operator with its source parentheses (`(Ops.<+>)`), while
+ * infix and ordinary qualified references use `Ops::<+>` / `Ops::map`.
+ * Qualified symbolic members are encoded as `Ops::(<+>)`: the parentheses are
+ * load-bearing because an operator such as `:::` may itself contain the graph's
+ * `::` hierarchy delimiter.
+ */
+export function normalizeHaskellReferenceName(referenceName: string): string {
+  const value = unwrapWholeParens(referenceName);
+  // Normalize an already-canonical spelling before trying dotted source
+  // syntax. A multi-segment module (`A.B::foo`) contains a dot too; taking the
+  // dotted branch first would corrupt it into `A::B::foo` on the second pass.
+  const canonical = value.match(new RegExp(
+    `^(${HASKELL_MODULE_NAME_SOURCE})::(.+)$`,
+    'u',
+  ));
+  if (canonical) {
+    return `${canonical[1]}::${canonicalHaskellQualifiedMember(canonical[2]!)}`;
+  }
+  const dotted = value.match(new RegExp(
+    `^(${HASKELL_MODULE_NAME_SOURCE})\\.(.+)$`,
+    'u',
+  ));
+  if (dotted) {
+    return `${dotted[1]}::${canonicalHaskellQualifiedMember(dotted[2]!)}`;
+  }
+  return value;
+}
+
+export interface HaskellReferenceNameParts {
+  normalized: string;
+  qualifier: string | null;
+  /** Unparenthesized identifier/operator spelling used by import mappings. */
+  member: string;
+}
+
+/** Parse the unambiguous canonical spelling without splitting operator text. */
+export function parseHaskellReferenceName(referenceName: string): HaskellReferenceNameParts {
+  const normalized = normalizeHaskellReferenceName(referenceName);
+  const qualified = normalized.match(new RegExp(
+    `^(${HASKELL_MODULE_NAME_SOURCE})::(.+)$`,
+    'u',
+  ));
+  if (!qualified) {
+    return { normalized, qualifier: null, member: unwrapWholeParens(normalized) };
+  }
+  return {
+    normalized,
+    qualifier: qualified[1]!,
+    member: unwrapWholeParens(qualified[2]!),
+  };
+}
+
+/** Node-name spellings used for a canonical Haskell value/operator name. */
+function haskellNodeNameVariants(name: string): string[] {
+  const { member } = parseHaskellReferenceName(name);
+  return HASKELL_IDENTIFIER_RE.test(member)
+    ? [member]
+    : [member, `(${member})`];
+}
+
+function haskellNodeExportParents(node: Node): HaskellReferenceNameParts[] {
+  return (node.decorators ?? [])
+    .filter((decorator) => decorator.startsWith('haskell-export-parent:'))
+    .map((decorator) => parseHaskellReferenceName(decorator.slice('haskell-export-parent:'.length)));
+}
+
+// Only immutable, non-global regular expressions are retained. FIFO eviction
+// avoids promoting a hot pattern on every node check; graph changes need no
+// invalidation because neither nodes nor match results are cached here.
+const haskellOwnerPatterns = new Map<string, RegExp>();
+const HASKELL_OWNER_PATTERN_LIMIT = 1_024;
+const HASKELL_OWNER_PATTERN_MAX_LENGTH = 1_024;
+
+export function haskellNodeOwnedBy(node: Node, parent: string): boolean {
+  const canonical = (value: string): string => value.startsWith('(') && value.endsWith(')')
+    ? value.slice(1, -1)
+    : value;
+  const canonicalParent = canonical(parent);
+  // Strip the exact leaf spelling before examining its owner. Splitting the
+  // full qualified name is incorrect for legal symbolic names containing
+  // `::` (`A::T::(:::)`), where the delimiter also occurs inside node.name.
+  const leafSuffix = `::${node.name}`;
+  const ownerPath = node.qualifiedName.endsWith(leafSuffix)
+    ? node.qualifiedName.slice(0, -leafSuffix.length)
+    : '';
+  let pattern = haskellOwnerPatterns.get(canonicalParent);
+  if (!pattern) {
+    const escapedParent = canonicalParent.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    pattern = new RegExp(`(?:^|::)(?:${escapedParent}|\\(${escapedParent}\\))(?:\\s.*)?$`, 'u');
+    if (canonicalParent.length <= HASKELL_OWNER_PATTERN_MAX_LENGTH) {
+      if (haskellOwnerPatterns.size >= HASKELL_OWNER_PATTERN_LIMIT) {
+        haskellOwnerPatterns.delete(haskellOwnerPatterns.keys().next().value!);
+      }
+      haskellOwnerPatterns.set(canonicalParent, pattern);
+    }
+  }
+  const ownerMatches = pattern.test(ownerPath);
+  return ownerMatches
+    // This is a candidate-name check. Keep the qualifier on the node so the
+    // identity proof can follow O.T rather than assume any same-named T owns it.
+    || haskellNodeExportParents(node).some((owner) => owner.member === canonicalParent);
+}
+
+const HASKELL_VALUE_KINDS = new Set<Node['kind']>([
+  'function', 'method', 'constant', 'variable', 'field', 'property', 'enum_member',
+]);
+
+const HASKELL_TYPE_KINDS = new Set<Node['kind']>([
+  'class', 'struct', 'interface', 'trait', 'protocol', 'enum', 'type_alias',
+]);
+
+function haskellValueNode(node: Node): boolean {
+  return HASKELL_VALUE_KINDS.has(node.kind);
+}
+
+function haskellTypeNode(node: Node): boolean {
+  return HASKELL_TYPE_KINDS.has(node.kind);
+}
+
+function haskellChildAllowsNamespace(
+  child: HaskellParentChildRestriction,
+  namespace: 'type' | 'value' | undefined,
+): boolean {
+  if (namespace === 'value' && child.haskellTypeOnly === true) return false;
+  if (namespace === 'type' && child.haskellValueOnly === true) return false;
+  return true;
+}
+
+function haskellChildMatchesNode(
+  child: HaskellParentChildRestriction,
+  node: Node,
+): boolean {
+  if (child.haskellTypeOnly === true && !haskellTypeNode(node)) return false;
+  if (child.haskellValueOnly === true && !haskellValueNode(node)) return false;
+  return true;
+}
+
+function splitHaskellList(value: string): string[] {
+  const items: string[] = [];
+  let item = '';
+  let depth = 0;
+  for (const char of value) {
+    if (char === '(') depth++;
+    else if (char === ')') depth--;
+    if (char === ',' && depth === 0) {
+      if (item.trim()) items.push(item.trim());
+      item = '';
+    } else {
+      item += char;
+    }
+  }
+  if (item.trim()) items.push(item.trim());
+  return items;
+}
+
+function parseHaskellImportChild(value: string): HaskellImportChild | null {
+  const trimmed = value.trim();
+  const explicitType = /^type\s+/.test(trimmed);
+  const explicitPattern = /^pattern\s+/.test(trimmed);
+  const cleaned = trimmed.replace(/^(?:type|pattern)\s+/, '');
+  const operator = cleaned.match(/^\(([^()]+)\)$/)?.[1]?.trim();
+  const name = operator
+    ?? cleaned.match(new RegExp(`^(${HASKELL_IDENTIFIER_SOURCE})`, 'u'))?.[1]
+    ?? '';
+  if (!name) return null;
+  // A subordinate uppercase name / constructor operator is resolved relative
+  // to its parent and may be either a constructor/pattern or an associated
+  // type. Lowercase names and ordinary operators are necessarily values.
+  const valueOnly = explicitPattern
+    || (!explicitType && (HASKELL_VARID_START_RE.test(name)
+      || (!name.startsWith(':') && operator !== undefined)));
+  return {
+    name,
+    ...(explicitType ? { typeOnly: true } : {}),
+    ...(valueOnly ? { valueOnly: true } : {}),
+  };
+}
+
+function parseHaskellImportItem(rawItem: string): HaskellImportItem | null {
+  const trimmed = rawItem.trim();
+  const explicitType = /^type\s+/.test(trimmed);
+  const explicitPattern = /^pattern\s+/.test(trimmed);
+  const cleaned = trimmed.replace(/^(?:type|pattern)\s+/, '');
+  if (!cleaned) return null;
+  const operatorHead = cleaned.match(/^\(([^()]+)\)([\s\S]*)$/);
+  const name = operatorHead?.[1]?.trim()
+    ?? cleaned.match(new RegExp(`^(${HASKELL_IDENTIFIER_SOURCE})`, 'u'))?.[1]
+    ?? '';
+  let childList: string | null = null;
+  if (operatorHead) {
+    const suffix = operatorHead[2]!.trim();
+    if (suffix) {
+      if (!suffix.startsWith('(') || !suffix.endsWith(')')) return null;
+      childList = suffix.slice(1, -1).trim();
+    }
+  } else {
+    if (!name) return null;
+    const open = cleaned.indexOf('(', name.length);
+    const close = cleaned.lastIndexOf(')');
+    if (open >= 0 && close > open) childList = cleaned.slice(open + 1, close).trim();
+  }
+  // A positive import/export item's uppercase head names a type or class,
+  // including when it has children (`T(T)` imports the constructor through
+  // the child, not the head). `pattern T` explicitly selects a value. Hiding
+  // lists deliberately discard this type-only restriction below: `hiding (T)`
+  // hides both the type and a same-named constructor (Haskell2010 §5.3.1).
+  const typeOnly = explicitType || (!explicitPattern && HASKELL_CONID_START_RE.test(name));
+  const valueOnly = explicitPattern || (!explicitType && !HASKELL_CONID_START_RE.test(name));
+  return {
+    name,
+    children: childList === null ? null : childList === '..' ? '*'
+      : splitHaskellList(childList).map(parseHaskellImportChild)
+          .filter((child): child is HaskellImportChild => child !== null),
+    ...(typeOnly ? { typeOnly: true } : {}),
+    ...(valueOnly ? { valueOnly: true } : {}),
+  };
+}
+
+/** Parse a qualified Haskell export item (`Origin.foo`, `O.T`, `(O.<+>)`). */
+function parseHaskellQualifiedExportItem(
+  rawItem: string,
+): { qualifier: string; item: HaskellImportItem } | null {
+  const trimmed = rawItem.trim();
+  const namespace = trimmed.match(/^(type|pattern)\s+/)?.[1];
+  let value = trimmed.replace(/^(?:type|pattern)\s+/, '');
+  if (value.startsWith('(') && value.endsWith(')')) {
+    value = value.slice(1, -1).trim();
+  }
+  const qualified = value.match(new RegExp(
+    `^((?:${HASKELL_CONID_SOURCE}\\.)+)([\\s\\S]+)$`,
+    'u',
+  ));
+  if (!qualified) return null;
+  const qualifier = qualified[1]!.slice(0, -1);
+  let localItem = qualified[2]!.trim();
+  if (!localItem) return null;
+  if (!new RegExp(`^${HASKELL_IDENTIFIER_SOURCE}`, 'u').test(localItem)
+    && !localItem.startsWith('(')) {
+    localItem = `(${localItem})`;
+  }
+  const item = parseHaskellImportItem(`${namespace ? `${namespace} ` : ''}${localItem}`);
+  return item ? { qualifier, item } : null;
+}
+
+const HASKELL_IMPORT_DECLARATION_RE = new RegExp(
+  `^(?:(safe)\\s+)?(?:(qualified)\\s+)?(?:"([^"]+)"\\s+)?(${HASKELL_MODULE_NAME_SOURCE})([\\s\\S]*)$`,
+  'u',
+);
+
+function haskellImportDeclarationHasModule(declaration: string): boolean {
+  const body = declaration.replace(/^import\s+/, '');
+  return HASKELL_IMPORT_DECLARATION_RE.test(body);
+}
+
+/** Strip Haskell comments once, then derive both import surfaces from the
+ *  shared text. The generic dispatchers below each strip independently, so a
+ *  caller that needs both (the topology hash) re-parsed the same file three
+ *  times. Both consumers take already-stripped text as their input contract,
+ *  so the shared result is byte-identical to what the old one-strip-each
+ *  path produced. */
+export function extractHaskellImportSurface(content: string): {
+  imports: ImportMapping[];
+  reExports: ReExport[];
+} {
+  const stripped = stripHaskellComments(content);
+  const imports = extractHaskellImportsFromStripped(stripped);
+  return {
+    imports,
+    reExports: extractHaskellReExportsFromStripped(stripped, imports),
+  };
+}
+
+function extractHaskellImports(content: string): ImportMapping[] {
+  return extractHaskellImportsFromStripped(stripHaskellComments(content));
+}
+
+/** Explicit layout separates the module's initial imports with semicolons,
+ * not newlines. Anchor at the module header and stop at the first declaration
+ * so source-looking strings or nested blocks can never introduce imports. */
+function explicitHaskellImportDeclarations(stripped: string): string[] | null {
+  const header = stripped.match(new RegExp(`^\\s*module\\s+${HASKELL_MODULE_NAME_SOURCE}\\s*`, 'u'));
+  let cursor = header?.[0].length ?? stripped.match(/^\s*/)![0].length;
+  if (header) {
+    if (stripped[cursor] === '(') {
+      let depth = 0;
+      do {
+        if (stripped[cursor] === '(') depth++;
+        else if (stripped[cursor] === ')') depth--;
+        cursor++;
+      } while (cursor < stripped.length && depth > 0);
+      if (depth !== 0) return null;
+    }
+    const where = stripped.slice(cursor).match(/^\s*where\b\s*/);
+    if (!where) return null;
+    cursor += where[0].length;
+  }
+  // Without a header, an opening brace starts the implicit Main module.
+  if (stripped[cursor] !== '{') return null;
+  cursor++;
+  const declarations: string[] = [];
+  while (cursor < stripped.length) {
+    while (cursor < stripped.length && /[\s;]/.test(stripped[cursor]!)) cursor++;
+    if (!/^import\s/.test(stripped.slice(cursor, cursor + 7))) break;
+    const start = cursor;
+    let depth = 0;
+    let inString = false;
+    for (; cursor < stripped.length; cursor++) {
+      const char = stripped[cursor]!;
+      if (inString) {
+        if (char === '\\') cursor++;
+        else if (char === '"') inString = false;
+      } else if (char === '"') inString = true;
+      else if (char === '(') depth++;
+      else if (char === ')') depth--;
+      else if (depth === 0 && (char === ';' || char === '}')) break;
+    }
+    declarations.push(stripped.slice(start, cursor).replace(/\s+/g, ' ').trim());
+    if (stripped[cursor] !== ';') break;
+    cursor++;
+  }
+  return declarations;
+}
+
+function haskellImportDeclarations(stripped: string): string[] {
+  const explicit = explicitHaskellImportDeclarations(stripped);
+  if (explicit !== null) return explicit;
+  const lines = stripped.split(/\r?\n/);
+
+  const declarations: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const first = lines[i]!;
+    if (!/^\s*import\b/.test(first)) continue;
+    let declaration = first.trim();
+    let depth = (declaration.match(/\(/g) ?? []).length - (declaration.match(/\)/g) ?? []).length;
+    const baseIndent = first.match(/^[ \t]*/)?.[0].length ?? 0;
+    while (i + 1 < lines.length) {
+      // Newlines (and comments, which the comment stripper preserves as
+      // whitespace) are ordinary lexical space inside an import declaration.
+      // Look through blank lines before deciding whether the next token is a
+      // continuation, but leave them for the outer scanner when it is not.
+      let nextIndex = i + 1;
+      while (nextIndex < lines.length && lines[nextIndex]!.trim() === '') nextIndex++;
+      if (nextIndex >= lines.length) break;
+      const next = lines[nextIndex]!;
+      const trimmedNext = next.trim();
+      const nextIndent = next.match(/^[ \t]*/)?.[0].length ?? 0;
+      const hasModule = haskellImportDeclarationHasModule(declaration);
+      const needsToken = !hasModule || /\b(?:as|hiding|safe)\s*$/.test(declaration);
+      const startsContinuation = /^(?:qualified\b|as\b|hiding\b|\()/.test(trimmedNext);
+      const continues = depth > 0
+        || (nextIndent > baseIndent && (needsToken || startsContinuation));
+      if (!continues || /^import\b/.test(trimmedNext)) break;
+      i = nextIndex;
+      declaration += ` ${next.trim()}`;
+      depth += (next.match(/\(/g) ?? []).length - (next.match(/\)/g) ?? []).length;
+    }
+    declarations.push(declaration.replace(/\s+/g, ' ').trim());
+  }
+  return declarations;
+}
+
+function extractHaskellImportsFromStripped(stripped: string): ImportMapping[] {
+  const mappings: ImportMapping[] = [];
+  for (const declaration of haskellImportDeclarations(stripped)) {
+    const body = declaration.replace(/^import\s+/, '');
+    const match = body.match(HASKELL_IMPORT_DECLARATION_RE);
+    if (!match) continue;
+    const packageQualifier = match[3];
+    const moduleName = match[4]!;
+    const tail = match[5] ?? '';
+    const listStart = tail.indexOf('(');
+    const modifiers = listStart >= 0 ? tail.slice(0, listStart) : tail;
+    const isQualified = !!match[2] || /\bqualified\b/.test(modifiers);
+    const isHiding = /\bhiding\b/.test(modifiers);
+    const alias = modifiers.match(new RegExp(
+      `\\bas\\s+(${HASKELL_MODULE_NAME_SOURCE})(?=\\s|$)`,
+      'u',
+    ))?.[1];
+    const listEnd = listStart >= 0 ? tail.lastIndexOf(')') : -1;
+    const items = listStart >= 0 && listEnd > listStart
+      ? splitHaskellList(tail.slice(listStart + 1, listEnd))
+          .map(parseHaskellImportItem)
+          .filter((item): item is HaskellImportItem => item !== null)
+      : [];
+
+    const directNames = items.map((item) => item.name);
+    const hasValueItem = new Set(items.filter((item) => !item.typeOnly).map((item) => item.name));
+    const hasTypeItem = new Set(items.filter((item) => !item.valueOnly).map((item) => item.name));
+    const typeOnlyNames = [...new Set(items
+      .filter((item) => item.typeOnly && !hasValueItem.has(item.name))
+      .map((item) => item.name))];
+    const valueOnlyNames = [...new Set(items
+      .filter((item) => item.valueOnly && !hasTypeItem.has(item.name))
+      .map((item) => item.name))];
+    const parentExports = items.filter((item) => item.children === '*').map((item) => item.name);
+    const parentChildren = items.flatMap((item) => Array.isArray(item.children)
+      ? item.children.map((child) => ({
+          parent: item.name,
+          child: child.name,
+          ...(child.typeOnly ? { haskellTypeOnly: true as const } : {}),
+          ...(child.valueOnly ? { haskellValueOnly: true as const } : {}),
+        }))
+      : []);
+    const restrictions = listStart < 0 ? {} : isHiding ? {
+      excludedNames: directNames,
+      excludedParentExports: parentExports,
+      excludedParentChildren: parentChildren,
+    } : {
+      includedNames: directNames,
+      includedParentExports: parentExports,
+      includedParentChildren: parentChildren,
+    };
+    // GHC's `hiding (type T)` still hides a same-spelled data constructor T;
+    // the namespace qualifier narrows positive import lists, not this deny-list
+    // case. Preserve the ordinary hiding semantics here.
+    const namespaceRestrictions = {
+      ...(!isHiding && typeOnlyNames.length > 0
+        ? { haskellTypeOnlyNames: typeOnlyNames }
+        : {}),
+      // Unlike `hiding (type T)`, which GHC defines to hide both same-spelled
+      // namespaces, `hiding (pattern P)` leaves a same-spelled type visible.
+      ...(valueOnlyNames.length > 0
+        ? { haskellValueOnlyNames: valueOnlyNames }
+        : {}),
+    };
+
+    // Even an unqualified Haskell import permits references through the full
+    // module name; a qualified import exposes only this namespace mapping.
+    mappings.push({
+      localName: alias ?? moduleName,
+      exportedName: '*',
+      source: moduleName,
+      ...(packageQualifier ? { packageQualifier } : {}),
+      isDefault: false,
+      isNamespace: true,
+      isQualifiedOnly: isQualified,
+      ...restrictions,
+      ...namespaceRestrictions,
+    });
+
+    if (isQualified) continue;
+    if (listStart < 0 || isHiding) {
+      mappings.push({
+        localName: '*',
+        exportedName: '*',
+        source: moduleName,
+        ...(packageQualifier ? { packageQualifier } : {}),
+        isDefault: false,
+        isNamespace: false,
+        ...restrictions,
+        ...namespaceRestrictions,
+      });
+      continue;
+    }
+
+    for (const item of items) {
+      mappings.push({
+        localName: item.name,
+        exportedName: item.name,
+        source: moduleName,
+        ...(packageQualifier ? { packageQualifier } : {}),
+        isDefault: false,
+        isNamespace: false,
+        ...(item.typeOnly ? { haskellTypeOnly: true } : {}),
+        ...(item.valueOnly ? { haskellValueOnly: true } : {}),
+      });
+      if (item.children === '*') {
+        mappings.push({
+          localName: '*',
+          exportedName: '*',
+          source: moduleName,
+          ...(packageQualifier ? { packageQualifier } : {}),
+          isDefault: false,
+          isNamespace: false,
+          parentExport: item.name,
+        });
+      } else if (item.children) {
+        for (const child of item.children) {
+          mappings.push({
+            localName: child.name,
+            exportedName: child.name,
+            source: moduleName,
+            ...(packageQualifier ? { packageQualifier } : {}),
+            isDefault: false,
+            isNamespace: false,
+            parentExport: item.name,
+            ...(child.typeOnly ? { haskellTypeOnly: true } : {}),
+            ...(child.valueOnly ? { haskellValueOnly: true } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  return mappings;
+}
+
+/**
  * Strip JS line + block comments from `content` while preserving
  * string literals (so `"//"` inside a string stays intact). A block
  * comment becomes one space, so the tokens either side stay apart. Used by
@@ -2911,6 +4051,7 @@ function stripJsComments(content: string): string {
  * fall through silently; resolution simply skips the broken file.
  */
 export function extractReExports(content: string, language: Language): ReExport[] {
+  if (language === 'haskell') return extractHaskellReExports(content);
   if (language === 'python') return extractPythonReExports(content);
   if (
     language !== 'typescript' &&
@@ -2960,6 +4101,415 @@ export function extractReExports(content: string, language: Language): ReExport[
   }
 
   return out;
+}
+
+/**
+ * Extract Haskell module re-exports from a module header:
+ *
+ *   module Facade (module Lib.Api, helper) where
+ *
+ * `module Lib.Api` is an explicit wildcard re-export. A named header item can
+ * also forward a symbol that was explicitly imported into the facade.
+ */
+function extractHaskellReExports(content: string): ReExport[] {
+  const stripped = stripHaskellComments(content);
+  return extractHaskellReExportsFromStripped(stripped, extractHaskellImportsFromStripped(stripped));
+}
+
+function extractHaskellReExportsFromStripped(cleaned: string, imports: ImportMapping[]): ReExport[] {
+  const header = cleaned.match(new RegExp(
+    `\\bmodule\\s+(${HASKELL_MODULE_NAME_SOURCE})\\s*`,
+    'u',
+  ));
+  if (!header) return [];
+  const open = header.index! + header[0].length;
+  if (cleaned[open] !== '(') return [];
+
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < cleaned.length; i++) {
+    if (cleaned[i] === '(') depth++;
+    else if (cleaned[i] === ')') {
+      depth--;
+      if (depth === 0) {
+        close = i;
+        break;
+      }
+    }
+  }
+  if (close < 0 || !/^\s*where\b/.test(cleaned.slice(close + 1))) return [];
+
+  const items = splitHaskellList(cleaned.slice(open + 1, close));
+
+  const out: ReExport[] = [];
+  const reExportKeys = new Set<string>();
+  const pushUnique = (reExport: ReExport): void => {
+    const key = JSON.stringify(reExport);
+    if (reExportKeys.has(key)) return;
+    reExportKeys.add(key);
+    out.push(reExport);
+  };
+  const restrictionsFrom = (imp: ImportMapping) => ({
+    ...(imp.haskellTypeOnlyNames ? { haskellTypeOnlyNames: imp.haskellTypeOnlyNames } : {}),
+    ...(imp.haskellValueOnlyNames ? { haskellValueOnlyNames: imp.haskellValueOnlyNames } : {}),
+    ...(imp.includedNames ? { includedNames: imp.includedNames } : {}),
+    ...(imp.includedParentExports ? { includedParentExports: imp.includedParentExports } : {}),
+    ...(imp.includedParentChildren ? { includedParentChildren: imp.includedParentChildren } : {}),
+    ...(imp.excludedNames ? { excludedNames: imp.excludedNames } : {}),
+    ...(imp.excludedParentExports ? { excludedParentExports: imp.excludedParentExports } : {}),
+    ...(imp.excludedParentChildren ? { excludedParentChildren: imp.excludedParentChildren } : {}),
+  });
+  const routes = getHaskellImportRouteIndex(imports);
+  // A wildcard and an explicit binding can both contribute. Keep their source
+  // order, since it is part of the persisted import-surface fingerprint.
+  let importOrder: Map<ImportMapping, number> | undefined;
+  const routesFor = (name: string, qualifier?: string): ImportMapping[] => {
+    if (qualifier !== undefined) return routes.namespacesByLocalName.get(qualifier) ?? [];
+    const named = routes.explicitByLocalName.get(name);
+    if (!named) return routes.wildcards;
+    if (!routes.wildcards.length) return named;
+    importOrder ??= new Map(imports.map((imp, index) => [imp, index]));
+    return [...named, ...routes.wildcards].sort((a, b) => importOrder!.get(a)! - importOrder!.get(b)!);
+  };
+  const mappingExposes = (
+    imp: ImportMapping,
+    name: string,
+    parent?: string,
+    namespace?: 'type' | 'value',
+    qualifier?: string,
+  ): boolean => {
+    if (qualifier !== undefined) {
+      if (!imp.isNamespace || imp.localName !== qualifier) return false;
+    } else if (imp.isNamespace) return false;
+    if (qualifier === undefined && imp.localName !== '*' && imp.localName !== name) return false;
+    if (qualifier !== undefined && imp.exportedName !== '*') return false;
+    if (imp.parentExport && imp.parentExport !== parent) return false;
+    if (namespace === 'value' && imp.haskellTypeOnly === true) return false;
+    if (namespace === 'type' && imp.haskellValueOnly === true) return false;
+    const namespaceMismatch = namespace === 'value'
+      ? imp.haskellTypeOnlyNames?.includes(name) === true
+      : namespace === 'type'
+        ? imp.haskellValueOnlyNames?.includes(name) === true
+        : false;
+    if (imp.excludedNames?.includes(name) && !namespaceMismatch) return false;
+    if (parent && imp.excludedParentExports?.includes(parent)) return false;
+    if (parent && imp.excludedParentChildren?.some((item) =>
+      item.parent === parent
+      && item.child === name
+      && haskellChildAllowsNamespace(item, namespace)
+    )) return false;
+    const hasAllowList = imp.includedNames !== undefined
+      || imp.includedParentExports !== undefined
+      || imp.includedParentChildren !== undefined;
+    if (!hasAllowList) return true;
+    return (imp.includedNames?.includes(name) === true && !namespaceMismatch)
+      || (!!parent && imp.includedParentExports?.includes(parent) === true)
+      || (!!parent && imp.includedParentChildren?.some((item) =>
+        item.parent === parent
+        && item.child === name
+        && haskellChildAllowsNamespace(item, namespace)
+      ) === true);
+  };
+  const sourcesFor = (
+    name: string,
+    parent?: string,
+    namespace?: 'type' | 'value',
+    qualifier?: string,
+  ): ImportMapping[] => {
+    const seen = new Set<string>();
+    return routesFor(name, qualifier).flatMap((imp): ImportMapping[] => {
+      // A leaf export may have entered scope as a grouped child. Retain each
+      // possible imported owner instead of requiring the export list to use
+      // the same grouping syntax as the import list.
+      const parents = parent !== undefined ? [parent]
+        : imp.parentExport ? [imp.parentExport]
+        : [undefined, ...imp.includedParentExports ?? [],
+            ...(imp.includedParentChildren ?? [])
+              .filter((child) => child.child === name && haskellChildAllowsNamespace(child, namespace))
+              .map((child) => child.parent)];
+      return [...new Set(parents)].flatMap((routeParent): ImportMapping[] => {
+        if (!mappingExposes(imp, name, routeParent, namespace, qualifier)) return [];
+        const typeOnly = !mappingExposes(imp, name, routeParent, 'value', qualifier);
+        const valueOnly = !mappingExposes(imp, name, routeParent, 'type', qualifier);
+        const key = `${imp.source}\0${imp.packageQualifier ?? ''}\0${routeParent ?? ''}\0${imp.localName}\0${typeOnly ? 1 : 0}\0${valueOnly ? 1 : 0}\0${JSON.stringify([imp.excludedParentExports, imp.excludedParentChildren])}`;
+        if (seen.has(key)) return [];
+        seen.add(key);
+        return [routeParent === imp.parentExport && typeOnly === !!imp.haskellTypeOnly && valueOnly === !!imp.haskellValueOnly
+          ? imp : { ...imp, parentExport: routeParent, haskellTypeOnly: typeOnly || undefined, haskellValueOnly: valueOnly || undefined }];
+      });
+    });
+  };
+
+  for (const rawItem of items) {
+    const moduleMatch = rawItem.match(new RegExp(
+      `^module\\s+(${HASKELL_MODULE_NAME_SOURCE})$`,
+      'u',
+    ));
+    if (moduleMatch) {
+      // `module X` exports entities in scope both as X.name and as name.
+      // An unqualified import supplies both itself; a qualified-only route
+      // needs an identity intersection with the other unqualified imports.
+      for (const imp of routes.namespacesByLocalName.get(moduleMatch[1]!) ?? []) {
+        pushUnique({
+          kind: 'wildcard',
+          source: imp.source,
+          ...(imp.packageQualifier ? { packageQualifier: imp.packageQualifier } : {}),
+          ...(imp.isQualifiedOnly ? { haskellRequireUnqualified: true } : {}),
+          ...restrictionsFrom(imp),
+        });
+      }
+      continue;
+    }
+
+    const qualifiedItem = parseHaskellQualifiedExportItem(rawItem);
+    const item = qualifiedItem?.item ?? parseHaskellImportItem(rawItem);
+    if (!item) continue;
+    const qualifier = qualifiedItem?.qualifier;
+    const namespace = item.typeOnly ? 'type' : item.valueOnly ? 'value' : undefined;
+    for (const imp of sourcesFor(item.name, undefined, namespace, qualifier)) {
+      if ((imp.excludedParentExports?.length ?? 0) > 0
+        || (imp.excludedParentChildren?.length ?? 0) > 0) {
+        // The leaf's owner is not always known until the upstream declaration
+        // is visited. Keep grouped hiding as a predicate on that declaration.
+        const typeOnly = item.typeOnly || imp.haskellTypeOnly;
+        const valueOnly = item.valueOnly || imp.haskellValueOnly;
+        pushUnique({
+          kind: 'wildcard',
+          source: imp.source,
+          ...(imp.packageQualifier ? { packageQualifier: imp.packageQualifier } : {}),
+          ...(imp.parentExport ? {
+            includedParentChildren: [{
+              parent: imp.parentExport,
+              child: item.name,
+              ...(typeOnly ? { haskellTypeOnly: true as const } : {}),
+              ...(valueOnly ? { haskellValueOnly: true as const } : {}),
+            }],
+          } : {
+            includedNames: [item.name],
+            ...(typeOnly ? { haskellTypeOnlyNames: [item.name] } : {}),
+            ...(valueOnly ? { haskellValueOnlyNames: [item.name] } : {}),
+            haskellClearParent: true,
+          }),
+          ...(imp.excludedParentExports ? { excludedParentExports: imp.excludedParentExports } : {}),
+          ...(imp.excludedParentChildren ? { excludedParentChildren: imp.excludedParentChildren } : {}),
+        });
+        continue;
+      }
+      pushUnique({
+        kind: 'named',
+        exportedName: item.name,
+        originalName: item.name,
+        source: imp.source,
+        ...(imp.parentExport ? { parentExport: imp.parentExport } : {}),
+        ...(imp.packageQualifier ? { packageQualifier: imp.packageQualifier } : {}),
+        ...((item.typeOnly || imp.haskellTypeOnly) ? { haskellTypeOnly: true } : {}),
+        ...((item.valueOnly || imp.haskellValueOnly) ? { haskellValueOnly: true } : {}),
+      });
+    }
+
+    if (Array.isArray(item.children)) {
+      for (const child of item.children) {
+        const childNamespace = child.typeOnly ? 'type' : child.valueOnly ? 'value' : undefined;
+        for (const imp of sourcesFor(child.name, item.name, childNamespace, qualifier)) {
+          pushUnique({
+            kind: 'named',
+            exportedName: child.name,
+            originalName: child.name,
+            source: imp.source,
+            ...(imp.packageQualifier ? { packageQualifier: imp.packageQualifier } : {}),
+            parentExport: item.name,
+            haskellVerifyExportParent: true,
+            ...((child.typeOnly || imp.haskellTypeOnly) ? { haskellTypeOnly: true } : {}),
+            ...((child.valueOnly || imp.haskellValueOnly) ? { haskellValueOnly: true } : {}),
+          });
+        }
+      }
+    } else if (item.children === '*') {
+      // Preserve the intersection between `T(..)` in the facade header and
+      // the constructors/methods that its own imports actually brought into
+      // scope. Explicit `T(A)` imports become named A re-exports; unrestricted
+      // or `T(..)` imports retain a parent-scoped wildcard.
+      for (const imp of imports) {
+        if (qualifier !== undefined) {
+          if (!imp.isNamespace || imp.localName !== qualifier) continue;
+        } else if (imp.isNamespace) continue;
+        if (!imp.isNamespace && imp.localName !== '*'
+          && (!imp.parentExport || imp.parentExport === item.name)) {
+          pushUnique({
+            kind: 'named',
+            exportedName: imp.localName,
+            originalName: imp.exportedName,
+            source: imp.source,
+            parentExport: item.name,
+            haskellVerifyExportParent: true,
+            ...(imp.packageQualifier ? { packageQualifier: imp.packageQualifier } : {}),
+            ...(imp.haskellTypeOnly ? { haskellTypeOnly: true } : {}),
+            ...(imp.haskellValueOnly ? { haskellValueOnly: true } : {}),
+          });
+          continue;
+        }
+        // A separately imported selector/constructor can be regrouped under
+        // its type too. Ownership is checked against the upstream node.
+        for (const name of imp.includedNames ?? []) {
+          pushUnique({
+            kind: 'named',
+            exportedName: name,
+            originalName: name,
+            source: imp.source,
+            parentExport: item.name,
+            haskellVerifyExportParent: true,
+            ...(imp.packageQualifier ? { packageQualifier: imp.packageQualifier } : {}),
+            ...(imp.haskellTypeOnlyNames?.includes(name) ? { haskellTypeOnly: true } : {}),
+            ...(imp.haskellValueOnlyNames?.includes(name) ? { haskellValueOnly: true } : {}),
+          });
+        }
+        // Qualified imports store selected children on their namespace
+        // mapping rather than as separate named bindings. `O.T(..)` exports
+        // precisely those visible children, with their original ownership.
+        for (const child of imp.includedParentChildren ?? []) {
+          if (child.parent !== item.name) continue;
+          pushUnique({
+            kind: 'named',
+            exportedName: child.child,
+            originalName: child.child,
+            source: imp.source,
+            parentExport: child.parent,
+            haskellVerifyExportParent: true,
+            ...(imp.packageQualifier ? { packageQualifier: imp.packageQualifier } : {}),
+            ...(child.haskellTypeOnly ? { haskellTypeOnly: true } : {}),
+            ...(child.haskellValueOnly ? { haskellValueOnly: true } : {}),
+          });
+        }
+        const unrestrictedWildcard = !imp.parentExport
+          && !imp.includedNames
+          && !imp.includedParentExports
+          && !imp.includedParentChildren;
+        const parentWildcard = (qualifier !== undefined || imp.localName === '*')
+          && (imp.parentExport === item.name
+            || imp.includedParentExports?.includes(item.name)
+            || unrestrictedWildcard);
+        if (!parentWildcard || imp.excludedParentExports?.includes(item.name)) continue;
+        pushUnique({
+          kind: 'wildcard',
+          source: imp.source,
+          ...(imp.packageQualifier ? { packageQualifier: imp.packageQualifier } : {}),
+          includedParentExports: [item.name],
+          haskellVerifyExportParent: true,
+          ...(imp.excludedNames ? { excludedNames: imp.excludedNames } : {}),
+          ...(imp.excludedParentExports ? { excludedParentExports: imp.excludedParentExports } : {}),
+          ...(imp.excludedParentChildren ? { excludedParentChildren: imp.excludedParentChildren } : {}),
+        });
+      }
+    }
+  }
+  return compactHaskellReExports(out);
+}
+
+/**
+ * Haskell permits a facade to list a name while importing many modules
+ * without explicit import lists. Without compiler scope information every
+ * such module is a conservative possible origin. Materializing that as one
+ * named route per (name x module) is exact but pathological on GHC
+ * compatibility facades, where it creates tens of thousands of objects and a
+ * similarly wide recursive walk.
+ *
+ * Group identity named routes by source into an allow-listed wildcard, and
+ * group parent-scoped wildcards with otherwise identical restrictions by
+ * unioning their parent allow-lists. Both transformations preserve the union
+ * of routes accepted by haskellReExportAllows. Renames and parent-qualified
+ * named routes remain separate because they carry additional semantics.
+ */
+function compactHaskellReExports(reExports: ReExport[]): ReExport[] {
+  const passthrough: ReExport[] = [];
+  const identityGroups = new Map<string, {
+    source: string;
+    packageQualifier?: string;
+    names: Set<string>;
+    typeNames: Set<string>;
+    valueNames: Set<string>;
+  }>();
+  const parentGroups = new Map<string, {
+    base: Omit<WildcardReExport, 'includedParentExports'>;
+    parents: Set<string>;
+  }>();
+
+  for (const reExport of reExports) {
+    if (reExport.kind === 'named'
+      && reExport.exportedName === reExport.originalName
+      && reExport.parentExport === undefined) {
+      const namespace = reExport.haskellTypeOnly
+        ? 'type' as const
+        : reExport.haskellValueOnly
+          ? 'value' as const
+          : undefined;
+      const key = `${reExport.source}\0${reExport.packageQualifier ?? ''}`;
+      let group = identityGroups.get(key);
+      if (!group) {
+        group = {
+          source: reExport.source,
+          ...(reExport.packageQualifier
+            ? { packageQualifier: reExport.packageQualifier }
+            : {}),
+          names: new Set(),
+          typeNames: new Set(),
+          valueNames: new Set(),
+        };
+        identityGroups.set(key, group);
+      }
+      group.names.add(reExport.exportedName);
+      if (namespace !== 'value') group.typeNames.add(reExport.exportedName);
+      if (namespace !== 'type') group.valueNames.add(reExport.exportedName);
+      continue;
+    }
+
+    if (reExport.kind === 'wildcard'
+      && reExport.includedParentExports !== undefined
+      && reExport.includedParentExports.length > 0
+      && reExport.includedNames === undefined
+      && reExport.includedParentChildren === undefined) {
+      const { includedParentExports, ...base } = reExport;
+      const key = JSON.stringify(base);
+      let group = parentGroups.get(key);
+      if (!group) {
+        group = { base, parents: new Set() };
+        parentGroups.set(key, group);
+      }
+      for (const parent of includedParentExports) {
+        group.parents.add(parent);
+      }
+      continue;
+    }
+
+    passthrough.push(reExport);
+  }
+
+  for (const group of identityGroups.values()) {
+    const names = [...group.names];
+    const typeOnlyNames = names.filter((name) =>
+      group.typeNames.has(name) && !group.valueNames.has(name)
+    );
+    const valueOnlyNames = names.filter((name) =>
+      group.valueNames.has(name) && !group.typeNames.has(name)
+    );
+    passthrough.push({
+      kind: 'wildcard',
+      source: group.source,
+      ...(group.packageQualifier ? { packageQualifier: group.packageQualifier } : {}),
+      includedNames: names,
+      ...(typeOnlyNames.length > 0 ? { haskellTypeOnlyNames: typeOnlyNames } : {}),
+      ...(valueOnlyNames.length > 0 ? { haskellValueOnlyNames: valueOnlyNames } : {}),
+      haskellClearParent: true,
+    });
+  }
+  for (const group of parentGroups.values()) {
+    passthrough.push({
+      ...group.base,
+      includedParentExports: [...group.parents],
+      haskellCollapsedParents: true,
+    });
+  }
+
+  return passthrough;
 }
 
 /**
@@ -3710,6 +5260,12 @@ export function resolveViaImport(
     return null;
   }
 
+  if (ref.language === 'haskell') {
+    // Haskell's import/export and type/value namespace rules are not compatible
+    // with the JS-style mapping fallback below. A miss here is intentional.
+    return resolveHaskellImportedReference(ref, imports, context);
+  }
+
   // Go cross-package calls: `pkga.FuncX(...)` extracts to referenceName
   // `pkga.FuncX` and the import `github.com/example/myproject/pkga`
   // maps to a *package directory* containing one or more .go files.
@@ -3951,6 +5507,643 @@ export function resolveViaImport(
   }
 
   return null;
+}
+
+/** Check import visibility after a record constructor has identified one exact field. */
+export function haskellRecordFieldIsVisible(
+  ref: UnresolvedRef,
+  field: Node,
+  context: ResolutionContext,
+): boolean {
+  const parsed = parseHaskellReferenceName(ref.referenceName);
+  if (field.filePath === ref.filePath) {
+    return parsed.qualifier === null || context.getNodesInFile(ref.filePath).some((node) =>
+      node.language === 'haskell' && node.kind === 'namespace' && node.name === parsed.qualifier
+    );
+  }
+  // DisambiguateRecordFields permits an unqualified label even when its field
+  // is in scope only under a module alias. Every import has a namespace route;
+  // traverse those routes with an exact-entity predicate, preserving export
+  // lists, hiding, parent selections, and package qualification.
+  const imports = context.getImportMappings(ref.filePath, 'haskell');
+  for (const imp of imports) {
+    if (!imp.isNamespace || imp.packageQualifier !== undefined) continue;
+    if (parsed.qualifier !== null && parsed.qualifier !== imp.localName) continue;
+    if (!haskellReExportCouldExposeName(imp, parsed.member, 'value')) continue;
+    const modulePath = resolveImportPath(imp.source, ref.filePath, 'haskell', context);
+    if (!modulePath) continue;
+    const target = findExportedSymbolResult(modulePath, {
+      isDefault: false,
+      isNamespace: false,
+      exportedName: parsed.member,
+      memberName: null,
+      haskellNamespace: 'value',
+      haskellAllows: (node) => node.id === field.id && haskellReExportAllows(imp, parsed.member, node),
+    }, 'haskell', context, new Set());
+    if (target && target !== HASKELL_EXPORT_AMBIGUOUS) return true;
+  }
+  return false;
+}
+
+/** Module-level declarations share the import namespace; only nested locals shadow it. */
+export function haskellImportConflictsWithLocal(
+  ref: UnresolvedRef,
+  localTarget: Node,
+  context: ResolutionContext,
+): boolean {
+  let memo = haskellLocalConflictMemos.get(context);
+  if (!memo) {
+    memo = new LRUCache(HASKELL_WILDCARD_TARGET_MEMO_LIMIT);
+    haskellLocalConflictMemos.set(context, memo);
+  }
+  // Only the namespace, import scope, spelling, and candidate affect this
+  // check; caller identity and source position were handled by lexical scope.
+  const valueContext = ref.referenceKind === 'calls' || ref.referenceKind === 'references'
+    || ref.referenceKind === 'function_ref' || ref.referenceKind === 'haskell_effect_alias';
+  const key = `${ref.filePath}\0${ref.referenceName}\0${valueContext ? 'v' : 't'}\0${localTarget.id}`;
+  const cached = memo.get(key);
+  if (cached !== undefined) return cached;
+  const result = resolveHaskellImportedReference(
+    ref,
+    context.getImportMappings(ref.filePath, 'haskell'),
+    context,
+    localTarget,
+  );
+  const conflicts = result?.targetNodeId !== localTarget.id;
+  memo.set(key, conflicts);
+  return conflicts;
+}
+
+/**
+ * Resolve Haskell references through the importing module's import table.
+ * Bare names search unqualified imports only; `Alias::member` searches the
+ * corresponding qualified module. Ambiguous matches are deliberately dropped.
+ */
+function resolveHaskellImportedReference(
+  ref: UnresolvedRef,
+  imports: ImportMapping[],
+  context: ResolutionContext,
+  localTarget?: Node,
+): ResolvedRef | null {
+  const parsedReference = parseHaskellReferenceName(ref.referenceName);
+  const referenceName = parsedReference.normalized;
+  const importIndex = getHaskellImportRouteIndex(imports);
+  const moduleFileNode = (moduleName: string): Node | undefined => {
+    const resolvedPath = resolveImportPath(moduleName, ref.filePath, 'haskell', context);
+    if (!resolvedPath) return undefined;
+    return context.getNodesInFile(resolvedPath).find((node) => node.kind === 'file');
+  };
+
+  if (ref.referenceKind === 'imports') {
+    // PackageImports selects a module from the named installed package, not a
+    // same-named home module. The extraction layer intentionally deduplicates
+    // module references, so retain a local import edge only when at least one
+    // ordinary import of that module is also present in this file.
+    const matchingMappings = importIndex.bySource.get(ref.referenceName) ?? [];
+    if (matchingMappings.length > 0
+      && matchingMappings.every((mapping) => mapping.packageQualifier !== undefined)) {
+      return null;
+    }
+    const fileNode = moduleFileNode(ref.referenceName);
+    return fileNode
+      ? { original: ref, targetNodeId: fileNode.id, confidence: 0.95, resolvedBy: 'import' }
+      : null;
+  }
+
+  const valueContext = ref.referenceKind === 'calls'
+    || ref.referenceKind === 'references'
+    || ref.referenceKind === 'function_ref'
+    || ref.referenceKind === 'haskell_effect_alias';
+  const haskellNamespace = valueContext ? 'value' as const : 'type' as const;
+
+  const wildcardTargets = (): HaskellWildcardTargets => {
+    let memo = haskellWildcardTargetMemos.get(context);
+    if (!memo) {
+      memo = new LRUCache(HASKELL_WILDCARD_TARGET_MEMO_LIMIT);
+      haskellWildcardTargetMemos.set(context, memo);
+    }
+    const key = `${ref.filePath}\0${haskellNamespace}\0${referenceName}`;
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+
+    const targetIds: string[] = [];
+    const seen = new Set<string>();
+    let ambiguous = false;
+    for (const imp of importIndex.wildcards) {
+      if (!haskellReExportCouldExposeName(imp, referenceName, haskellNamespace)) continue;
+      // Package-qualified and otherwise unindexed unrestricted imports do not
+      // prove that this particular name is in scope. Exact named imports are
+      // handled separately and do fail closed.
+      if (imp.packageQualifier !== undefined) continue;
+      if (resolveImportPath(imp.source, ref.filePath, 'haskell', context) === null) continue;
+      const target = findInModuleResult(imp.source, referenceName, imp);
+      if (target === HASKELL_EXPORT_AMBIGUOUS) {
+        ambiguous = true;
+        break;
+      }
+      if (!target || seen.has(target.id)) continue;
+      seen.add(target.id);
+      targetIds.push(target.id);
+      if (targetIds.length > 1) {
+        // Both consumers reject an ambiguous wildcard scope. Later imports
+        // cannot remove either visible target, so their facade walks add no
+        // information. Count distinct entities, not routes to the same one.
+        ambiguous = true;
+        break;
+      }
+    }
+    const result = { targetIds, ambiguous };
+    memo.set(key, result);
+    return result;
+  };
+
+  const findInModuleResult = (
+    moduleName: string,
+    exportedName: string,
+    mapping?: ImportMapping,
+  ): ExportedSymbolWalkResult => {
+    // A package-qualified module cannot denote a project-local (home-package)
+    // file. Cabal component/package ownership is not modeled yet, so resolving
+    // it locally would be confidently wrong; leave the external dependency
+    // unresolved instead.
+    if (mapping?.packageQualifier !== undefined) return undefined;
+    if (valueContext && mapping?.haskellTypeOnly === true) return undefined;
+    if (!valueContext && mapping?.haskellValueOnly === true) return undefined;
+    const resolvedPath = resolveImportPath(moduleName, ref.filePath, 'haskell', context);
+    if (!resolvedPath) return undefined;
+    const mappingNeedsPredicate = !!mapping && (
+      mapping.includedNames !== undefined
+      || mapping.includedParentExports !== undefined
+      || mapping.includedParentChildren !== undefined
+      || mapping.excludedNames !== undefined
+      || mapping.excludedParentExports !== undefined
+      || mapping.excludedParentChildren !== undefined
+      || mapping.haskellTypeOnlyNames !== undefined
+      || mapping.haskellValueOnlyNames !== undefined
+    );
+    // Direct declarations and re-exports form one Haskell export namespace.
+    // Apply this import's restrictions during (not after) that global
+    // ambiguity check so `B(field)` can select B, while bare `field` cannot
+    // silently prefer a facade-local field over a re-exported one.
+    return findExportedSymbolResult(
+      resolvedPath,
+      {
+        isDefault: false,
+        isNamespace: false,
+        exportedName,
+        memberName: null,
+        ...(mapping?.parentExport ? { haskellParent: mapping.parentExport } : {}),
+        haskellNamespace,
+        ...(mappingNeedsPredicate ? {
+          haskellAllows: (node: Node) => haskellReExportAllows(mapping, exportedName, node),
+        } : {}),
+      },
+      'haskell',
+      context,
+      new Set()
+    );
+  };
+  const findInModule = (
+    moduleName: string,
+    exportedName: string,
+    mapping?: ImportMapping,
+  ): Node | undefined => {
+    const result = findInModuleResult(moduleName, exportedName, mapping);
+    return result === HASKELL_EXPORT_AMBIGUOUS ? undefined : result;
+  };
+
+  const uniqueResult = (nodes: Node[]): ResolvedRef | null => {
+    const unique = [...new Map(nodes.map((node) => [node.id, node])).values()];
+    if (unique.length !== 1) return null;
+    return {
+      original: ref,
+      targetNodeId: unique[0]!.id,
+      confidence: 0.95,
+      resolvedBy: 'import',
+    };
+  };
+
+  if (parsedReference.qualifier !== null) {
+    const receiver = parsedReference.qualifier;
+    const member = parsedReference.member;
+    if (!member) return null;
+    const targets: Node[] = localTarget ? [localTarget] : [];
+    let hasUnindexedCompetitor = false;
+    for (const imp of importIndex.namespacesByLocalName.get(receiver) ?? []) {
+      if (!haskellReExportCouldExposeName(imp, member, haskellNamespace)) continue;
+      const target = findInModuleResult(imp.source, member, imp);
+      // A qualified alias can be shared by several imports. Ambiguity inside
+      // any one local module still participates in that combined scope; do
+      // not discard it and accidentally select a unique target from a later
+      // import using the same alias.
+      if (target === HASKELL_EXPORT_AMBIGUOUS) return null;
+      if (target) targets.push(target);
+      else if (imp.packageQualifier !== undefined
+        || resolveImportPath(imp.source, ref.filePath, 'haskell', context) === null) {
+        // Several qualified imports may deliberately share one alias. An
+        // unindexed route that could expose this member is an unresolved
+        // competitor, not permission to select the one indexed module.
+        hasUnindexedCompetitor = true;
+      }
+    }
+    return hasUnindexedCompetitor ? null : uniqueResult(targets);
+  }
+
+  // Every unqualified import contributes to the same scope. An explicit
+  // import list does not outrank an unrestricted import: `import A (foo)` plus
+  // `import B` is ambiguous when A.foo and B.foo are distinct, but remains
+  // valid when both routes denote the same original entity.
+  const explicitTargets: Node[] = localTarget ? [localTarget] : [];
+  let hasExplicitImport = localTarget !== undefined;
+  let hasUnresolvedExplicitImport = false;
+  for (const imp of importIndex.explicitByLocalName.get(referenceName) ?? []) {
+    if (valueContext && imp.haskellTypeOnly === true) continue;
+    if (!valueContext && imp.haskellValueOnly === true) continue;
+    hasExplicitImport = true;
+    const target = findInModule(imp.source, imp.exportedName, imp);
+    if (target) explicitTargets.push(target);
+    else hasUnresolvedExplicitImport = true;
+  }
+  // T(..) also imports a same-spelled value constructor T, when one exists.
+  // Its parent entry is type-only, so obtain an authorized child witness from
+  // the parent-wide route before considering unrelated wildcard facades. This
+  // lets it use the same global uniqueness check as other explicit imports.
+  // An absent/ambiguous child is not evidence that T denotes a constructor;
+  // leave the ordinary wildcard ambiguity check in charge in that case.
+  if (valueContext && !hasExplicitImport) {
+    for (const imp of importIndex.wildcards) {
+      if (imp.parentExport !== referenceName) continue;
+      const target = findInModule(imp.source, referenceName, imp);
+      if (!target) continue;
+      explicitTargets.push(target);
+      hasExplicitImport = true;
+      break;
+    }
+  }
+  // An explicit route that points outside the index is still authoritative.
+  // Falling back merely because it produced no local target can attach the
+  // reference to an unrelated same-named symbol from a wildcard import, and
+  // on deep facades it also fans one miss through the entire re-export graph.
+  if (hasExplicitImport) {
+    // A locally resolved explicit route plus an external/unindexed one is not
+    // uniquely local: valid Haskell would see both bindings and reject the
+    // use as ambiguous. Do not let index visibility choose the local side.
+    if (hasUnresolvedExplicitImport) return null;
+    const explicit = uniqueResult(explicitTargets);
+    if (!explicit) return null;
+
+    // A wildcard route can only resolve to an exported Haskell node with this
+    // name. When the explicit entity is the sole such node in the entire
+    // index, no local wildcard import can possibly introduce a distinct
+    // competitor, so avoid touching the facade graph at all. This is the
+    // common case and keeps the correctness check cheap on large projects.
+    const hasDistinctIndexedCandidate = haskellNodeNameVariants(referenceName).some((variant) =>
+      context.getNodesByName(variant).some((node) =>
+        node.language === 'haskell'
+        && node.isExported === true
+        && (valueContext ? haskellValueNode(node) : haskellTypeNode(node))
+        && node.id !== explicit.targetNodeId
+      )
+    );
+    if (!hasDistinctIndexedCandidate) return explicit;
+
+    // Only locally indexed wildcard modules can prove a competing binding.
+    // External unrestricted imports are not evidence that they export this
+    // particular name; treating every such dependency as a competitor would
+    // make ordinary Prelude/package imports erase nearly all local edges.
+    // Stop on the first distinct local entity, and rely on the exported-symbol
+    // memo for repeated (module, name) probes across call sites.
+    const wildcard = wildcardTargets();
+    if (wildcard.ambiguous
+      || wildcard.targetIds.some((targetId) => targetId !== explicit.targetNodeId)) return null;
+    return explicit;
+  }
+
+  const wildcard = wildcardTargets();
+  if (wildcard.ambiguous || wildcard.targetIds.length !== 1) return null;
+  return {
+    original: ref,
+    targetNodeId: wildcard.targetIds[0]!,
+    confidence: 0.95,
+    resolvedBy: 'import',
+  };
+}
+
+/**
+ * Canonical modules that define the nominal computation heads accepted by the
+ * Haskell point-free alias extractor. A name match alone is deliberately not
+ * evidence: projects routinely define their own `ExceptT`, `ST`, etc.
+ */
+const CANONICAL_HASKELL_EFFECT_MODULES = new Map<string, ReadonlySet<string>>([
+  ['IO', new Set(['Prelude'])],
+  ['ExceptT', new Set(['Control.Monad.Except', 'Control.Monad.Trans.Except'])],
+  ['ReaderT', new Set(['Control.Monad.Reader', 'Control.Monad.Trans.Reader'])],
+  ['StateT', new Set([
+    'Control.Monad.State', 'Control.Monad.State.Strict', 'Control.Monad.State.Lazy',
+    'Control.Monad.Trans.State', 'Control.Monad.Trans.State.Strict',
+    'Control.Monad.Trans.State.Lazy',
+  ])],
+  ['WriterT', new Set([
+    'Control.Monad.Writer', 'Control.Monad.Writer.Strict', 'Control.Monad.Writer.Lazy',
+    'Control.Monad.Trans.Writer', 'Control.Monad.Trans.Writer.Strict',
+    'Control.Monad.Trans.Writer.Lazy',
+  ])],
+  ['RWST', new Set([
+    'Control.Monad.RWS', 'Control.Monad.RWS.Strict', 'Control.Monad.RWS.Lazy',
+    'Control.Monad.Trans.RWS', 'Control.Monad.Trans.RWS.Strict',
+    'Control.Monad.Trans.RWS.Lazy',
+  ])],
+  ['ST', new Set(['Control.Monad.ST'])],
+  ['STM', new Set(['Control.Concurrent.STM'])],
+]);
+
+/** Packages that own the allow-listed module spellings under PackageImports. */
+const CANONICAL_HASKELL_EFFECT_PACKAGES = new Map<string, ReadonlySet<string>>([
+  ['Prelude', new Set(['base'])],
+  ['Control.Monad.ST', new Set(['base'])],
+  ['Control.Concurrent.STM', new Set(['stm'])],
+  ['Control.Monad.Except', new Set(['mtl'])],
+  ['Control.Monad.Reader', new Set(['mtl'])],
+  ['Control.Monad.State', new Set(['mtl'])],
+  ['Control.Monad.State.Strict', new Set(['mtl'])],
+  ['Control.Monad.State.Lazy', new Set(['mtl'])],
+  ['Control.Monad.Writer', new Set(['mtl'])],
+  ['Control.Monad.Writer.Strict', new Set(['mtl'])],
+  ['Control.Monad.Writer.Lazy', new Set(['mtl'])],
+  ['Control.Monad.RWS', new Set(['mtl'])],
+  ['Control.Monad.RWS.Strict', new Set(['mtl'])],
+  ['Control.Monad.RWS.Lazy', new Set(['mtl'])],
+  ['Control.Monad.Trans.Except', new Set(['transformers'])],
+  ['Control.Monad.Trans.Reader', new Set(['transformers'])],
+  ['Control.Monad.Trans.State', new Set(['transformers'])],
+  ['Control.Monad.Trans.State.Strict', new Set(['transformers'])],
+  ['Control.Monad.Trans.State.Lazy', new Set(['transformers'])],
+  ['Control.Monad.Trans.Writer', new Set(['transformers'])],
+  ['Control.Monad.Trans.Writer.Strict', new Set(['transformers'])],
+  ['Control.Monad.Trans.Writer.Lazy', new Set(['transformers'])],
+  ['Control.Monad.Trans.RWS', new Set(['transformers'])],
+  ['Control.Monad.Trans.RWS.Strict', new Set(['transformers'])],
+  ['Control.Monad.Trans.RWS.Lazy', new Set(['transformers'])],
+]);
+
+const HASKELL_TYPE_DECLARATION_KINDS = new Set<Node['kind']>([
+  'class', 'struct', 'interface', 'trait', 'enum', 'type_alias',
+]);
+
+
+/**
+ * Prove that a Haskell type head visible at `filePath` originates from one of
+ * its canonical defining modules. Local facades are followed only through
+ * explicit module-header re-exports; an unresolved non-canonical module, a
+ * local declaration, an ambiguous route, or a cycle is a conservative miss.
+ *
+ * This is intentionally separate from value resolution. The RHS target being
+ * a function says nothing about whether a same-named result type is an effect.
+ */
+export function haskellEffectHeadHasCanonicalOrigin(
+  filePath: string,
+  rawHead: string,
+  context: ResolutionContext,
+): boolean {
+  const { member } = parseHaskellReferenceName(rawHead);
+  const canonicalModules = CANONICAL_HASKELL_EFFECT_MODULES.get(member);
+  return canonicalModules !== undefined && haskellNameHasCanonicalOrigin(filePath, rawHead, context, {
+    canonicalModules,
+    canonicalPackages: CANONICAL_HASKELL_EFFECT_PACKAGES,
+    namespace: 'type',
+    implicitPrelude: member === 'IO',
+  });
+}
+
+interface HaskellCanonicalOriginOptions {
+  canonicalModules: ReadonlySet<string>;
+  canonicalPackages: ReadonlyMap<string, ReadonlySet<string>>;
+  namespace: 'type' | 'value';
+  implicitPrelude: boolean;
+  /** Class owning this member in each canonical module; absent for free values/types. */
+  canonicalParents?: ReadonlyMap<string, string>;
+}
+
+export function haskellNameHasCanonicalOrigin(
+  filePath: string,
+  rawHead: string,
+  context: ResolutionContext,
+  options: HaskellCanonicalOriginOptions,
+): boolean {
+  let memo = haskellOriginMemos.get(context);
+  if (!memo) {
+    memo = { results: new LRUCache(HASKELL_ORIGIN_MEMO_LIMIT), policyIds: new WeakMap(), nextPolicyId: 0 };
+    haskellOriginMemos.set(context, memo);
+  }
+  // The callers' allow-lists are immutable for a cache generation, but each
+  // call constructs a fresh options object. Identify every policy collection,
+  // not that wrapper object or only the spelling of the queried member.
+  const policyId = (policy: object): number => {
+    let id = memo.policyIds.get(policy);
+    if (id === undefined) { id = memo.nextPolicyId++; memo.policyIds.set(policy, id); }
+    return id;
+  };
+  const key = `${policyId(options.canonicalModules)}\0${policyId(options.canonicalPackages)}\0${options.canonicalParents ? policyId(options.canonicalParents) : ''}\0${options.namespace}\0${options.implicitPrelude ? 1 : 0}\0${filePath}\0${normalizeHaskellReferenceName(rawHead)}`;
+  const cached = memo.results.get(key);
+  if (cached !== undefined) return cached;
+  // Only a whole proof may be reused. Recursive results depend on ancestry,
+  // depth, and the remaining shared budget, so they are never memoized here.
+  const result = haskellNameHasCanonicalOriginUncached(filePath, rawHead, context, options);
+  memo.results.set(key, result);
+  return result;
+}
+
+function haskellNameHasCanonicalOriginUncached(
+  filePath: string,
+  rawHead: string,
+  context: ResolutionContext,
+  options: HaskellCanonicalOriginOptions,
+): boolean {
+  const parsedHead = parseHaskellReferenceName(rawHead);
+  const qualifier = parsedHead.qualifier;
+  const leaf = parsedHead.member;
+  const { canonicalModules, canonicalPackages, namespace } = options;
+
+  const mappings = context.getImportMappings(filePath, 'haskell');
+  const mappingIndex = getHaskellImportRouteIndex(mappings);
+  type OriginRestriction = ImportMapping | NamedReExport | WildcardReExport;
+  type ModuleRoute = Pick<ImportMapping, 'source' | 'packageQualifier'> & {
+    /** Alternative import/export selections leading to the same module. */
+    restrictions: OriginRestriction[];
+  };
+  const mergeRoutes = (routes: ModuleRoute[]): ModuleRoute[] => {
+    const bySource = new Map<string, ModuleRoute>();
+    for (const route of routes) {
+      const key = `${route.source}\0${route.packageQualifier ?? ''}`;
+      const existing = bySource.get(key);
+      if (!existing) bySource.set(key, route);
+      else if (route.restrictions.length === 0) existing.restrictions = [];
+      else if (existing.restrictions.length > 0) existing.restrictions.push(...route.restrictions);
+    }
+    return [...bySource.values()];
+  };
+  const relevantMappings = qualifier === null
+    ? [...(mappingIndex.explicitByLocalName.get(leaf) ?? []), ...mappingIndex.wildcards]
+    : mappingIndex.namespacesByLocalName.get(qualifier) ?? [];
+  const sourceRoutes: ModuleRoute[] = relevantMappings
+    .filter((mapping) => {
+      if (namespace === 'value' ? mapping.haskellTypeOnly : mapping.haskellValueOnly) return false;
+      if (qualifier !== null) {
+        return mapping.isNamespace
+          && mapping.localName === qualifier
+          && haskellReExportCouldExposeName(mapping, leaf, namespace);
+      }
+      if (mapping.isNamespace || mapping.isQualifiedOnly) return false;
+      if (mapping.localName !== '*' && mapping.localName !== leaf) return false;
+      return haskellReExportCouldExposeName(mapping, leaf, namespace);
+    })
+    .map((mapping) => ({
+      source: mapping.source,
+      restrictions: [mapping],
+      ...(mapping.packageQualifier ? { packageQualifier: mapping.packageQualifier } : {}),
+    }));
+  if (options.implicitPrelude && qualifier === null) {
+    const source = context.readFile(filePath) ?? '';
+    const explicitPrelude = mappingIndex.bySource.has('Prelude');
+    const noImplicitPrelude = /\{\-#\s*LANGUAGE\b[^#]*\bNoImplicitPrelude\b[^#]*#-\}/s.test(source)
+      || /^\s*{-#\s*OPTIONS_GHC\b[^#]*-XNoImplicitPrelude\b[^#]*#-}/m.test(source);
+    if (!explicitPrelude && !noImplicitPrelude) sourceRoutes.push({ source: 'Prelude', restrictions: [] });
+  }
+  // Two imports of one module can expose disjoint parent/namespace selections.
+  // Merge their union without dropping restrictions or repeating the walk.
+  const uniqueRoutes = mergeRoutes(sourceRoutes);
+  if (uniqueRoutes.length === 0) return false;
+
+  // Share one budget across the entire proof, not one budget per branch.
+  // An exhausted branch invalidates the proof even if another route succeeded.
+  let remainingRoutes = 10_000;
+  let exhausted = false;
+  type Origin = 'canonical' | 'noncanonical' | 'absent';
+  const routeOrigin = (
+    route: ModuleRoute,
+    fromFile: string,
+    visited: ReadonlySet<string>,
+    inheritedRestrictions: OriginRestriction[][] = [],
+  ): Origin => {
+    if (--remainingRoutes < 0 || visited.size >= 64) {
+      exhausted = true;
+      return 'noncanonical';
+    }
+    const { source: moduleName, packageQualifier } = route;
+    const restrictions = route.restrictions.length === 0
+      ? inheritedRestrictions
+      : [...inheritedRestrictions, route.restrictions];
+    const allows = (node: Node): boolean => restrictions.every((alternatives) =>
+      alternatives.some((restriction) => {
+        if ('kind' in restriction && restriction.kind === 'named') {
+          return !restriction.parentExport || haskellNodeOwnedBy(node, restriction.parentExport);
+        }
+        return haskellReExportAllows(restriction, leaf, node);
+      })
+    );
+    const canonicalVisible = (): boolean => {
+      const parent = options.canonicalParents?.get(moduleName);
+      // The policy's member/owner pair is the evidence needed to evaluate
+      // parent-scoped lists even when the canonical package is not indexed.
+      const canonicalNode: Node = {
+        id: '', name: leaf, qualifiedName: `${moduleName}::${parent ? `${parent}::` : ''}${leaf}`,
+        kind: namespace === 'type' ? 'type_alias' : parent ? 'method' : 'function',
+        language: 'haskell', filePath: '', isExported: true,
+        startLine: 0, endLine: 0, startColumn: 0, endColumn: 0, updatedAt: 0,
+      };
+      return allows(canonicalNode);
+    };
+    if (packageQualifier) {
+      if (!canonicalModules.has(moduleName)) return 'noncanonical';
+      return canonicalPackages.get(moduleName)?.has(packageQualifier) === true
+        ? canonicalVisible() ? 'canonical' : 'absent'
+        : 'noncanonical';
+    }
+    const localPath = resolveImportPath(moduleName, fromFile, 'haskell', context);
+    if (canonicalModules.has(moduleName)) {
+      // An indexed project-local module can shadow a package's canonical name;
+      // the module spelling alone is then not proof of package provenance.
+      const localModules = context.getNodesByName(moduleName).filter((node) =>
+        node.language === 'haskell' && node.kind === 'namespace'
+      );
+      return localPath === null
+        && localModules.length === 0
+        ? canonicalVisible() ? 'canonical' : 'absent'
+        : 'noncanonical';
+    }
+    // An unindexed custom/external module might export the same name. Without
+    // source to disprove that route it is a conservative competitor.
+    if (!localPath) return 'noncanonical';
+    const visitKey = `${localPath}\0${leaf}`;
+    if (visited.has(visitKey)) return 'noncanonical';
+    const nextVisited = new Set(visited);
+    nextVisited.add(visitKey);
+
+    if (context.getNodesInFile(localPath).some((node) =>
+      node.language === 'haskell'
+      && parseHaskellReferenceName(node.name).member === leaf
+      && node.isExported === true
+      && allows(node)
+      && (namespace === 'type'
+        ? HASKELL_TYPE_DECLARATION_KINDS.has(node.kind)
+        : haskellValueNode(node))
+    )) return 'noncanonical';
+
+    const reExportIndex = getReExportRouteIndex(context.getReExports?.(localPath, 'haskell') ?? []);
+    const routes = [
+      ...(reExportIndex.namedByExportedName.get(leaf) ?? []),
+      ...reExportIndex.wildcards,
+    ]
+      .flatMap((reExport): ModuleRoute[] => {
+        // External canonical modules have no indexed declaration IDs with
+        // which to prove a qualified/unqualified entity intersection. The
+        // nominal-origin walker must not bypass the graph walk's proof.
+        if (reExport.kind === 'wildcard' && reExport.haskellRequireUnqualified) return [];
+        if (reExport.kind === 'named') {
+          if (namespace === 'value' ? reExport.haskellTypeOnly : reExport.haskellValueOnly) return [];
+          return reExport.exportedName === leaf && reExport.originalName === leaf
+            ? [{
+                source: reExport.source,
+                restrictions: [reExport],
+                ...(reExport.packageQualifier
+                  ? { packageQualifier: reExport.packageQualifier }
+                  : {}),
+              }]
+            : [];
+        }
+        return haskellReExportCouldExposeName(reExport, leaf, namespace)
+          ? [{
+              source: reExport.source,
+              restrictions: [reExport],
+              ...(reExport.packageQualifier
+                ? { packageQualifier: reExport.packageQualifier }
+                : {}),
+            }]
+          : [];
+      });
+    const unique = mergeRoutes(routes);
+    if (unique.length === 0) return 'absent';
+    let foundCanonical = false;
+    for (const nextRoute of unique) {
+      const origin = routeOrigin(nextRoute, localPath, nextVisited, restrictions);
+      // A competing origin already disproves the claim; traversing its
+      // siblings cannot restore it, even when they contain canonical names.
+      if (origin === 'noncanonical') return 'noncanonical';
+      if (origin === 'canonical') foundCanonical = true;
+    }
+    return foundCanonical ? 'canonical' : 'absent';
+  };
+
+  // Multiple imports exposing the same head are safe only when every route
+  // reaches the same canonical family. A custom competitor therefore demotes
+  // the alias rather than exploiting resolver ordering.
+  let foundCanonical = false;
+  for (const route of uniqueRoutes) {
+    const origin = routeOrigin(route, filePath, new Set());
+    if (origin === 'noncanonical') return false;
+    if (origin === 'canonical') foundCanonical = true;
+  }
+  return !exhausted && foundCanonical;
 }
 
 /** Whether `source`, imported in a file of `language`, is an ES module specifier written as a name, not a path. */
@@ -4689,10 +6882,181 @@ function findGoPackageMember(
   return null;
 }
 
-/** Recursive depth cap for re-export chain following. Real codebases
- *  rarely chain barrels more than 2–3 deep; 8 is a generous safety
- *  net that still bounds worst-case work. */
+/** Preserve the existing barrel limit outside Haskell. Haskell facades can
+ *  legitimately form longer chains and need path-local visibility checks. */
 export const REEXPORT_MAX_DEPTH = 8;
+const HASKELL_REEXPORT_MAX_DEPTH = 64;
+/** Bound total work, not just depth: a small diamond graph can have billions
+ *  of paths. Exhaustion is an incomplete search, never proof of uniqueness. */
+const REEXPORT_MAX_VISITS = 10_000;
+/** One lookup may spend this many auxiliary state/route checks proving
+ * absence. Keep it separate from the exact walk's unchanged budget: a failed
+ * optimization must never make a previously complete search run out early. */
+// Measured GHC facade closures exceed 8192 state/route checks. Allow those
+// lookup-local proofs to complete without changing the exact 10000-visit or
+// depth-64 limits; an incomplete auxiliary proof still yields no bound.
+const HASKELL_ABSENCE_PROOF_MAX_VISITS = 16_384;
+interface ReExportTraversal {
+  remaining: number;
+  exhausted: boolean;
+  /** Reuse composite keys on converging paths. File/name strings are already
+   * hashed by the runtime; repeatedly concatenating long paths dominates
+   * cached-negative hits. Bounded by this lookup's exact/auxiliary budgets. */
+  haskellKeys?: (Map<string, Map<string, string>> | undefined)[];
+  /** Optional NodeId reads for path-local singleton rejection. Never retain
+   * nodes globally or repeat a SQL lookup on each converging path. */
+  haskellBoundNodes?: Map<string, Node | null>;
+  /** Proof evidence belongs to this lookup only. Reusing it across lookups
+   * would let earlier references change which paths fit the fixed budgets. */
+  haskellAbsence?: {
+    seen: Set<string>;
+    attempted: Set<string>;
+    absent: Set<string>;
+    nonempty: Map<string, HaskellExportBound>;
+    remaining: number;
+  };
+  haskellProofs?: Map<string, ExportedSymbolWalkResult>;
+  haskellActiveProofs?: Set<string>;
+  haskellProofCycles?: number;
+}
+
+/** Identity proofs share the caller's work budget. Never memoize a proof that
+ * encountered an active ancestor: its answer may depend on that ancestry. */
+function haskellIdentityProof(
+  key: string,
+  traversal: ReExportTraversal,
+  prove: () => ExportedSymbolWalkResult,
+): ExportedSymbolWalkResult {
+  if (traversal.exhausted) return undefined;
+  const memo = traversal.haskellProofs ??= new Map();
+  if (memo.has(key)) return memo.get(key);
+  const active = traversal.haskellActiveProofs ??= new Set();
+  if (active.has(key)) {
+    traversal.haskellProofCycles = (traversal.haskellProofCycles ?? 0) + 1;
+    return undefined;
+  }
+  const cyclesBefore = traversal.haskellProofCycles ?? 0;
+  active.add(key);
+  try {
+    const result = prove();
+    if (!traversal.exhausted && cyclesBefore === (traversal.haskellProofCycles ?? 0)) {
+      memo.set(key, result);
+    }
+    return result;
+  } finally {
+    active.delete(key);
+  }
+}
+
+/** Test membership of one declaration, not uniqueness of its spelling. A
+ * module export intersects entities even when another imported entity has
+ * the same name (notably DuplicateRecordFields selectors). */
+function haskellScopedEntity(
+  filePath: string,
+  node: Node,
+  context: ResolutionContext,
+  depth: number,
+  traversal: ReExportTraversal,
+  qualifier: string | null = null,
+): ExportedSymbolWalkResult {
+  return haskellIdentityProof(`scope\0${filePath}\0${qualifier ?? ''}\0${node.id}`, traversal, () => {
+    if (qualifier === null && node.filePath === filePath) return node;
+    const name = parseHaskellReferenceName(node.name).member;
+    const namespace = haskellTypeNode(node) ? 'type' : 'value';
+    const imports = getHaskellImportRouteIndex(context.getImportMappings(filePath, 'haskell'));
+    const routes = qualifier === null
+      ? [...imports.explicitByLocalName.get(name) ?? [], ...imports.wildcards]
+      : imports.namespacesByLocalName.get(qualifier) ?? [];
+    for (const imp of routes) {
+      if (imp.packageQualifier !== undefined
+        || (namespace === 'value' ? imp.haskellTypeOnly : imp.haskellValueOnly)
+        || !haskellReExportCouldExposeName(imp, name, namespace)) continue;
+      const upstream = resolveImportPath(imp.source, filePath, 'haskell', context);
+      if (!upstream) continue;
+      const candidate = findExportedSymbolWalk(upstream, {
+        isDefault: false,
+        isNamespace: false,
+        exportedName: imp.exportedName === '*' ? name : imp.exportedName,
+        memberName: null,
+        haskellNamespace: namespace,
+        ...(imp.parentExport ? { haskellParent: imp.parentExport } : {}),
+        haskellAllows: (target) => target.id === node.id && haskellReExportAllows(imp, name, target),
+      }, 'haskell', context, new Set(), depth + 1, traversal);
+      if (traversal.exhausted) return undefined;
+      if (candidate && candidate !== HASKELL_EXPORT_AMBIGUOUS) return candidate;
+    }
+    return undefined;
+  });
+}
+
+function haskellExportParentMatches(
+  filePath: string,
+  parentName: string,
+  node: Node,
+  context: ResolutionContext,
+  depth: number,
+  traversal: ReExportTraversal,
+): boolean {
+  if (!haskellNodeOwnedBy(node, parentName)) return false;
+  const parent = haskellIdentityProof(`parent\0${filePath}\0${parentName}`, traversal, () =>
+    findExportedSymbolWalk(filePath, {
+      isDefault: false,
+      isNamespace: false,
+      exportedName: parentName,
+      memberName: null,
+      haskellNamespace: 'type',
+    }, 'haskell', context, new Set(), depth + 1, traversal)
+  );
+  if (!parent || parent === HASKELL_EXPORT_AMBIGUOUS) return false;
+  const statedOwners = haskellNodeExportParents(node)
+    .filter((owner) => owner.member === parseHaskellReferenceName(parentName).member);
+  for (const owner of statedOwners) {
+    if (owner.qualifier === null) continue;
+    const imported = haskellScopedEntity(node.filePath, parent, context, depth, traversal, owner.qualifier);
+    if (imported && imported !== HASKELL_EXPORT_AMBIGUOUS && imported.id === parent.id) return true;
+  }
+  // Explicit qualification takes precedence over an unrelated local T (or a
+  // different unqualified import). A failed O.T proof cannot fall back to T.
+  if (statedOwners.length > 0 && statedOwners.every((owner) => owner.qualifier !== null)) return false;
+  // File identity distinguishes A.T from B.T even when both own `value`.
+  if (node.filePath === parent.filePath) return true;
+  const localParents = haskellNodeNameVariants(parentName).flatMap((name) =>
+    nodesInFileNamed(node.filePath, name, context)
+      .filter((candidate) => candidate.language === 'haskell' && haskellTypeNode(candidate))
+  );
+  if (localParents.length > 0) return localParents.some((candidate) => candidate.id === parent.id);
+  // Bundled patterns and data-family instances can belong to a type imported
+  // by their defining module. Prove that imported declaration's identity too.
+  const imported = haskellScopedEntity(node.filePath, parent, context, depth, traversal);
+  return !!imported && imported !== HASKELL_EXPORT_AMBIGUOUS && imported.id === parent.id;
+}
+
+function haskellReExportIdentityAllows(
+  filePath: string,
+  reExport: NamedReExport | WildcardReExport,
+  node: Node,
+  context: ResolutionContext,
+  depth: number,
+  traversal: ReExportTraversal,
+): boolean {
+  if (reExport.haskellVerifyExportParent) {
+    const parents = reExport.kind === 'named'
+      ? reExport.parentExport ? [reExport.parentExport] : []
+      : [...reExport.includedParentExports ?? [],
+          ...(reExport.includedParentChildren ?? [])
+            .filter((child) => child.child === parseHaskellReferenceName(node.name).member
+              && haskellChildMatchesNode(child, node))
+            .map((child) => child.parent)];
+    if (!parents.some((parent) =>
+      haskellExportParentMatches(filePath, parent, node, context, depth, traversal)
+    )) return false;
+  }
+  if (reExport.kind === 'wildcard' && reExport.haskellRequireUnqualified) {
+    const imported = haskellScopedEntity(filePath, node, context, depth, traversal);
+    if (!imported || imported === HASKELL_EXPORT_AMBIGUOUS || imported.id !== node.id) return false;
+  }
+  return true;
+}
 
 /**
  * Find an exported symbol in `filePath`, following `export { x } from
@@ -4704,38 +7068,234 @@ export const REEXPORT_MAX_DEPTH = 8;
  * nothing — the existing code only looked for declarations IN the
  * resolved file, not declarations the file forwarded.
  */
+type ExportedSymbolWant = {
+  isDefault: boolean;
+  isNamespace: boolean;
+  exportedName: string;
+  memberName: string | null;
+  haskellParent?: string;
+  /** OR of equivalent named-route owners; a later named hop replaces it. */
+  haskellParentAlternatives?: readonly string[];
+  /** Haskell names inhabit disjoint type and value namespaces. */
+  haskellNamespace?: 'type' | 'value';
+  /** Path-local Haskell export-list restrictions accumulated by wildcard re-exports. */
+  haskellAllows?: (node: Node) => boolean;
+  /** Pure spelling variants shared by wildcard hops; named renames start fresh. */
+  haskellNameVariants?: string[];
+};
+
+// Converging facades examine the same wildcard routes for the same spelling
+// many times. Keep the last spelling for the file's current list and fill only
+// the positions a walk examines. The weak key lets the re-export cache evict
+// its list. Each visit still spends its own budget and checks its own parents
+// and visibility predicates.
+interface HaskellWildcardLookup {
+  routes: WildcardReExport[];
+  name: string;
+  namespace: ExportedSymbolWant['haskellNamespace'];
+  hops: ({ next: string; visibility: HaskellVisibilityIndex } | null)[];
+}
+
+function haskellWildcardLookup(
+  file: FileExportIndex, routes: WildcardReExport[], name: string, namespace: ExportedSymbolWant['haskellNamespace'],
+): HaskellWildcardLookup {
+  const byRoutes = file.haskellWildcardLookups ??= new WeakMap();
+  const cached = byRoutes.get(routes);
+  if (cached && cached.name === name && cached.namespace === namespace) return cached;
+  const lookup = { routes, name, namespace, hops: [] };
+  byRoutes.set(routes, lookup);
+  return lookup;
+}
+
+function haskellWildcardHop(lookup: HaskellWildcardLookup, at: number, filePath: string, context: ResolutionContext) {
+  const cached = lookup.hops[at];
+  if (cached !== undefined) return cached;
+  const route = lookup.routes[at]!;
+  if (route.packageQualifier !== undefined) return lookup.hops[at] = null;
+  const visibility = getHaskellVisibilityIndex(route);
+  const next = haskellReExportCouldExposeName(route, lookup.name, lookup.namespace, visibility)
+    && resolveImportPath(route.source, filePath, 'haskell', context);
+  return lookup.hops[at] = next ? { next, visibility } : null;
+}
+
+function haskellAbsenceKey(filePath: string, name: string, namespace: ExportedSymbolWant['haskellNamespace'], traversal: ReExportTraversal): string | undefined {
+  if (filePath.length + name.length + (namespace?.length ?? 0) + 2 > HASKELL_ABSENCE_MAX_KEY_LENGTH) return undefined;
+  const byNamespace = traversal.haskellKeys ??= [];
+  const byFile = byNamespace[namespace === 'type' ? 1 : namespace === 'value' ? 2 : 0] ??= new Map();
+  let byName = byFile.get(filePath);
+  if (!byName) {
+    byName = new Map();
+    byFile.set(filePath, byName);
+  }
+  let key = byName.get(name);
+  if (key === undefined) {
+    key = `${filePath}\0${name}\0${namespace ?? ''}`;
+    byName.set(name, key);
+  }
+  return key;
+}
+
+/** Prove absence in a SUPERSET of the path-local export graph. Ignore owners,
+ * inherited predicates and ancestor exclusions, but retain named renames and
+ * namespace checks. A completely drained worklist can prove either absence
+ * or an upper bound of one candidate ID. The exact walk must still find an
+ * authorized candidate before using that bound to exclude competitors.
+ * Seeing a cycle is not itself a completed proof for that state.
+ *
+ * Run at a converging state, where repeated negative walks are expensive.
+ * Completed evidence stays inside this lookup: cross-lookup reuse could
+ * make bounded recall depend on reference order or worker assignment.
+ * Worklists and proof work have one auxiliary budget for the whole lookup
+ * (not one per hop), independent of earlier lookups' proof history.
+ * Two possible IDs disable this optimization; partial proofs never establish
+ * absence or uniqueness. Unsuccessful proofs leave the exact budget intact. */
+function proveHaskellExportAbsent(
+  filePath: string,
+  want: ExportedSymbolWant,
+  context: ResolutionContext,
+  depth: number,
+  traversal: ReExportTraversal,
+): boolean {
+  if (want.isDefault || want.isNamespace || want.memberName) return false;
+  const key = haskellAbsenceKey(filePath, want.exportedName, want.haskellNamespace, traversal);
+  if (key === undefined) return false;
+  const state = traversal.haskellAbsence ??= {
+    seen: new Set(), attempted: new Set(), absent: new Set(), nonempty: new Map(), remaining: HASKELL_ABSENCE_PROOF_MAX_VISITS,
+  };
+  if (state.absent.has(key)) return true;
+  if (state.nonempty.has(key)) return false;
+  if (!state.seen.has(key)) {
+    state.seen.add(key);
+    return false;
+  }
+  if (state.remaining <= 0 || state.attempted.has(key)) return false;
+  state.attempted.add(key);
+  const pending: { file: string; name: string; depth: number }[] = [];
+  const discovered = new Set<string>();
+  const candidates = new Set<string>();
+  const unknown = (): false => {
+    // This is only a decision not to optimize, never an export result.
+    state.nonempty.set(key, HASKELL_EXPORT_BOUND_UNKNOWN);
+    return false;
+  };
+  const includeCandidate = (id: string): boolean => {
+    candidates.add(id);
+    return candidates.size <= 1 || unknown();
+  };
+  const spend = (): boolean => {
+    if (state.remaining <= 0) return false;
+    state.remaining--;
+    return true;
+  };
+  const enqueue = (file: string, name: string, atDepth: number): boolean => {
+    const nextKey = haskellAbsenceKey(file, name, want.haskellNamespace, traversal);
+    if (nextKey === undefined) return false;
+    if (state.absent.has(nextKey) || discovered.has(nextKey)) return true;
+    const bound = state.nonempty.get(nextKey);
+    if (bound !== undefined) {
+      // Skipping a known singleton without contributing its ID would hide
+      // a competitor and could incorrectly publish an absence.
+      return bound === HASKELL_EXPORT_BOUND_UNKNOWN ? unknown() : includeCandidate(bound);
+    }
+    if (atDepth > HASKELL_REEXPORT_MAX_DEPTH || !spend()) return false;
+    // Charge on discovery, before allocating a queue entry, so a broad facade
+    // cannot allocate an unbounded worklist before the next budget check.
+    discovered.add(nextKey);
+    pending.push({ file, name, depth: atDepth });
+    return true;
+  };
+  if (!enqueue(filePath, want.exportedName, depth)) return false;
+  for (let cursor = 0; cursor < pending.length; cursor++) {
+    const current = pending[cursor]!;
+    const index = getFileExportIndex(current.file, context);
+    const nodes = exportedNodesByName(index, current.file, context);
+    for (const name of haskellNodeNameVariants(current.name)) {
+      for (const node of nodes.get(name) ?? []) {
+        if (want.haskellNamespace === 'value' ? !haskellValueNode(node)
+          : want.haskellNamespace === 'type' ? !haskellTypeNode(node) : false) continue;
+        if (!includeCandidate(node.id)) return false;
+      }
+    }
+    const routes = getReExportRouteIndex(context.getReExports?.(current.file, 'haskell') ?? []);
+    for (const entry of getHaskellNamedRoutes(routes, current.name)) {
+      if (!spend()) return false;
+      const rex = entry.route;
+      if (rex.packageQualifier !== undefined
+        || (want.haskellNamespace === 'value' && rex.haskellTypeOnly === true)
+        || (want.haskellNamespace === 'type' && rex.haskellValueOnly === true)) continue;
+      const next = resolveImportPath(rex.source, current.file, 'haskell', context);
+      if (!next) continue;
+      // The ordinary walker gives this spelling default-export semantics.
+      // Those semantics are deliberately outside the negative oracle.
+      if (rex.originalName === 'default' || !enqueue(next, rex.originalName, current.depth + 1)) return false;
+    }
+    const wildcards = haskellWildcardLookup(index, routes.wildcards, current.name, want.haskellNamespace);
+    for (let at = 0; at < routes.wildcards.length; at++) {
+      if (!spend()) return false;
+      const hop = haskellWildcardHop(wildcards, at, current.file, context);
+      if (hop && !enqueue(hop.next, current.name, current.depth + 1)) return false;
+    }
+  }
+  // Every discovered state and every cycle exit has now been examined.
+  if (candidates.size === 1) {
+    const only = candidates.values().next().value!;
+    state.nonempty.set(key, only);
+    // Publish only the root's singleton. Giving this loose bound to actually
+    // empty descendants would prevent their useful absence proofs later.
+    return false;
+  }
+  // Absence in the superset holds under ANY path-local restriction.
+  for (const absentKey of discovered) state.absent.add(absentKey);
+  return true;
+}
+
 function findExportedSymbol(
   filePath: string,
-  want: {
-    isDefault: boolean;
-    isNamespace: boolean;
-    exportedName: string;
-    memberName: string | null;
-  },
+  want: ExportedSymbolWant,
   language: Language,
   context: ResolutionContext,
   visited: Set<string>,
   depth = 0,
   members: MemberAnswers = 'after'
 ): Node | undefined {
+  const result = findExportedSymbolResult(filePath, want, language, context, visited, depth, members);
+  return result === HASKELL_EXPORT_AMBIGUOUS ? undefined : result;
+}
+
+function findExportedSymbolResult(
+  filePath: string,
+  want: ExportedSymbolWant,
+  language: Language,
+  context: ResolutionContext,
+  visited: Set<string>,
+  depth = 0,
+  members: MemberAnswers = 'after'
+): ExportedSymbolWalkResult {
+  const walk = (): ExportedSymbolWalkResult => {
+    const traversal: ReExportTraversal = { remaining: REEXPORT_MAX_VISITS, exhausted: false };
+    const result = findExportedSymbolWalk(filePath, want, language, context, visited, depth, traversal, members);
+    // Reuse the conservative ambiguity result so an incomplete route cannot
+    // disappear when combined with a successful sibling import or facade.
+    return traversal.exhausted ? HASKELL_EXPORT_AMBIGUOUS : result;
+  };
   // Memoize fresh (top-level) lookups only: recursive re-export steps carry a
   // populated `visited` set, whose contents change the reachable answer.
   // Every ref to the same imported symbol repeats this exact walk, so the
   // top-level memo removes the re-export chase + per-file linear scans from
   // all but the first occurrence.
-  if (depth === 0 && visited.size === 0 && members === 'after') {
+  if (depth === 0 && visited.size === 0 && members === 'after' && !want.haskellAllows && !want.haskellParentAlternatives) {
     let memo = exportedSymbolMemos.get(context);
     if (!memo) {
       memo = new Map();
       exportedSymbolMemos.set(context, memo);
     }
-    const key = `${filePath}\0${want.isDefault ? 1 : 0}${want.isNamespace ? 1 : 0}\0${want.exportedName}\0${want.memberName ?? ''}\0${language}`;
+    const key = `${filePath}\0${want.isDefault ? 1 : 0}${want.isNamespace ? 1 : 0}\0${want.exportedName}\0${want.memberName ?? ''}\0${want.haskellParent ?? ''}\0${want.haskellNamespace ?? ''}\0${language}`;
     if (memo.has(key)) return memo.get(key);
-    const result = findExportedSymbolWalk(filePath, want, language, context, visited, depth, members);
-    memo.set(key, result);
-    return result;
+    const walked = walk();
+    memo.set(key, walked);
+    return walked;
   }
-  return findExportedSymbolWalk(filePath, want, language, context, visited, depth, members);
+  return walk();
 }
 
 /**
@@ -4748,146 +7308,324 @@ type MemberAnswers = 'after' | 'no' | 'yes';
 
 function findExportedSymbolWalk(
   filePath: string,
-  want: {
-    isDefault: boolean;
-    isNamespace: boolean;
-    exportedName: string;
-    memberName: string | null;
-  },
+  want: ExportedSymbolWant,
   language: Language,
   context: ResolutionContext,
   visited: Set<string>,
   depth: number,
-  members: MemberAnswers
-): Node | undefined {
-  if (depth > REEXPORT_MAX_DEPTH) return undefined;
-  if (visited.has(filePath)) return undefined;
-  visited.add(filePath);
-
-  const exportIndex = getFileExportIndex(filePath, context);
-
-  // 1. Direct hit: the symbol is declared in this file.
-  if (want.isDefault) {
-    // What the file's own `export default` statement exports beats any
-    // guess; an anonymous default is no node at all, and no neighbour is it.
-    const stated = statedDefaultExport(filePath, exportIndex, context);
-    if (stated === 'anonymous') return undefined;
-    // CommonJS: `module.exports = createApplication`, or `= require('./lib/express')`.
-    // Said outright, so it beats the guess below at a neighbour assigned to
-    // `exports.x = function …`, which is flagged exported.
-    const commonJs = typeof stated === 'object' ? null : commonJsDefaultExport(filePath, context);
-    if (commonJs?.source) {
-      const next = resolveImportPath(commonJs.source, filePath, language, context);
-      const forwarded = next ? findExportedSymbol(next, want, language, context, visited, depth + 1, members) : undefined;
-      if (forwarded) return forwarded;
-    } else if (commonJs?.name) {
-      const bound = moduleBindingsFirst(filePath, nodesInFileNamed(filePath, commonJs.name, context)
-        .filter((n) => DEFAULT_BINDING_KINDS.has(n.kind))
-        .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn))[0];
-      if (bound) return bound;
-    }
-    // Svelte/Vue single-file components ARE the module's default export,
-    // but are extracted as kind 'component' (not function/class), so the
-    // fallback prefers the component node. Without it, an `export { default
-    // as X } from './X.svelte'` barrel never resolves and the component shows
-    // a false 0 callers (#629).
-    const direct = esmDefaultExport(filePath, exportIndex, context);
-    if (direct) return direct;
-  } else if (want.isNamespace && want.memberName) {
-    const direct = exportedByName(filePath, exportIndex, want.memberName, context);
-    if (direct) return direct;
-    // `module.exports = require('./lib/m')` forwards the whole module.
-    const source = commonJsDefaultExport(filePath, context)?.source;
-    const next = source ? resolveImportPath(source, filePath, language, context) : null;
-    const forwarded = next ? findExportedSymbol(next, want, language, context, visited, depth + 1, members) : undefined;
-    if (forwarded) return forwarded;
-  } else {
-    const direct = exportedByName(filePath, exportIndex, want.exportedName, context);
-    if (direct) return direct;
-    // `require('./x').default` and `const { default: X } = require('./x')` read
-    // the `default` property of module.exports. A CommonJS module sets it by
-    // name (`exports.default = fn`, the dual `module.exports.default = X`),
-    // found just above. A module written as an ES module sets it to its
-    // default export, `export default class Foo`, which is no named export —
-    // the answer when the module has no such property. Only in the module
-    // asked for: `export * from` never forwards a default.
-    if (
-      depth === 0 &&
-      want.exportedName === 'default' &&
-      ESM_IMPORT_LANGUAGES.has(language) &&
-      hasEsmDefaultExport(filePath, exportIndex, context)
-    ) {
-      const esmDefault = esmDefaultExport(filePath, exportIndex, context);
-      if (esmDefault) return esmDefault;
-    }
+  traversal: ReExportTraversal,
+  members: MemberAnswers = 'after',
+): ExportedSymbolWalkResult {
+  if (traversal.exhausted) return undefined;
+  if (traversal.remaining-- <= 0) {
+    traversal.exhausted = true;
+    return undefined;
   }
+  if (visited.has(filePath)) return undefined;
+  const haskellMode = language === 'haskell';
+  if (depth > (haskellMode ? HASKELL_REEXPORT_MAX_DEPTH : REEXPORT_MAX_DEPTH)) {
+    // A hidden competitor beyond the limit makes a Haskell export's apparent
+    // uniqueness unproven. Keep the historical non-Haskell depth behavior.
+    if (haskellMode) traversal.exhausted = true;
+    return undefined;
+  }
+  if (haskellMode && proveHaskellExportAbsent(filePath, want, context, depth, traversal)) return undefined;
+  const haskellKey = haskellMode && !want.isDefault && !want.isNamespace && !want.memberName
+    && traversal.haskellAbsence
+    ? haskellAbsenceKey(filePath, want.exportedName, want.haskellNamespace, traversal) : undefined;
+  const bound = haskellKey === undefined ? undefined : traversal.haskellAbsence?.nonempty.get(haskellKey);
+  const haskellSingleton = typeof bound === 'string' ? bound : undefined;
+  if (haskellSingleton !== undefined && want.haskellAllows && context.getNodeById) {
+    const nodes = traversal.haskellBoundNodes ??= new Map();
+    if (!nodes.has(haskellSingleton)) nodes.set(haskellSingleton, context.getNodeById(haskellSingleton));
+    const candidate = nodes.get(haskellSingleton);
+    // Every named hop retains this predicate and wildcards only strengthen it.
+    // If it rejects the sole possible ID, this path is empty. Owner constraints
+    // do NOT have this property (named hops can reset them). Never publish this
+    // path-specific rejection as a global ABSENT proof or return a cached node.
+    if (candidate?.id === haskellSingleton && !want.haskellAllows(candidate)) return undefined;
+  }
+  visited.add(filePath);
+  try {
+    // Haskell uses this set as a synchronous recursion stack; finally restores
+    // it before another route runs. Other languages retain their shared
+    // visited set to visit converging barrels once per lookup.
+    const exportIndex = getFileExportIndex(filePath, context);
+    const exportedNames = language === 'haskell'
+      ? want.haskellNameVariants ?? haskellNodeNameVariants(want.exportedName)
+      : [want.exportedName];
+    // Haskell can expose the same value name from a local declaration and one
+    // or more `module X` re-exports. All authorized candidates participate in
+    // the ambiguity check; a direct declaration must not win merely because it
+    // is visited first.
+    let haskellCandidate: Node | undefined;
+    let haskellAmbiguous = false;
+    const addHaskellCandidate = (node: Node): void => {
+      if (haskellCandidate && haskellCandidate.id !== node.id) haskellAmbiguous = true;
+      else haskellCandidate = node;
+    };
+    const uniqueHaskellCandidate = (): ExportedSymbolWalkResult => {
+      return haskellAmbiguous ? HASKELL_EXPORT_AMBIGUOUS : haskellCandidate;
+    };
 
-  // 2. Re-export hit: the file forwards the symbol to another module.
-  const reExports = context.getReExports?.(filePath, language) ?? [];
-  if (reExports.length === 0) return members === 'no' ? undefined : exportedMember(exportIndex, want);
+    // 1. Direct hit: the symbol is declared in this file.
+    if (want.isDefault) {
+      // What the file's own `export default` statement exports beats any
+      // guess; an anonymous default is no node at all, and no neighbour is it.
+      const stated = statedDefaultExport(filePath, exportIndex, context);
+      if (stated === 'anonymous') return undefined;
+      // CommonJS: `module.exports = createApplication`, or `= require('./lib/express')`.
+      // Said outright, so it beats the guess below at a neighbour assigned to
+      // `exports.x = function …`, which is flagged exported.
+      const commonJs = typeof stated === 'object' ? null : commonJsDefaultExport(filePath, context);
+      if (commonJs?.source) {
+        const next = resolveImportPath(commonJs.source, filePath, language, context);
+        const forwarded = next ? findExportedSymbolWalk(next, want, language, context, visited, depth + 1, traversal, members) : undefined;
+        if (forwarded) return forwarded;
+      } else if (commonJs?.name) {
+        const bound = moduleBindingsFirst(filePath, nodesInFileNamed(filePath, commonJs.name, context)
+          .filter((n) => DEFAULT_BINDING_KINDS.has(n.kind))
+          .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn))[0];
+        if (bound) return bound;
+      }
+      // Svelte/Vue single-file components ARE the module's default export,
+      // but are extracted as kind 'component' (not function/class), so the
+      // fallback prefers the component node. Without it, an `export { default
+      // as X } from './X.svelte'` barrel never resolves and the component shows
+      // a false 0 callers (#629).
+      const direct = esmDefaultExport(filePath, exportIndex, context);
+      if (direct) return direct;
+    } else if (want.isNamespace && want.memberName) {
+      const direct = exportedByName(filePath, exportIndex, want.memberName, context);
+      if (direct) return direct;
+      // `module.exports = require('./lib/m')` forwards the whole module.
+      const source = commonJsDefaultExport(filePath, context)?.source;
+      const next = source ? resolveImportPath(source, filePath, language, context) : null;
+      const forwarded = next ? findExportedSymbolWalk(next, want, language, context, visited, depth + 1, traversal, members) : undefined;
+      if (forwarded) return forwarded;
+    } else {
+      for (const name of exportedNames) {
+        if (language === 'haskell') {
+          const candidates = (exportedNodesByName(exportIndex, filePath, context).get(name) ?? [])
+            .filter((node) => {
+              const parents = want.haskellParentAlternatives ?? (want.haskellParent ? [want.haskellParent] : []);
+              return !parents.length || parents.some((parent) => haskellNodeOwnedBy(node, parent)
+                && (!haskellNodeExportParents(node).some((owner) => owner.qualifier !== null)
+                  || haskellExportParentMatches(filePath, parent, node, context, depth, traversal)));
+            })
+            .filter((node) => want.haskellNamespace === 'value'
+              ? haskellValueNode(node)
+              : want.haskellNamespace === 'type'
+                ? haskellTypeNode(node)
+                : true)
+            .filter((node) => !want.haskellAllows || want.haskellAllows(node));
+          for (const candidate of candidates) addHaskellCandidate(candidate);
+          if (haskellAmbiguous) return HASKELL_EXPORT_AMBIGUOUS;
+          if (haskellCandidate && haskellCandidate.id === haskellSingleton) return haskellCandidate;
+        } else {
+          const direct = exportedByName(filePath, exportIndex, name, context);
+          if (direct) return direct;
+        }
+      }
+      // `require('./x').default` and `const { default: X } = require('./x')` read
+      // the `default` property of module.exports. A CommonJS module sets it by
+      // name (`exports.default = fn`, the dual `module.exports.default = X`),
+      // found just above. A module written as an ES module sets it to its
+      // default export, `export default class Foo`, which is no named export —
+      // the answer when the module has no such property. Only in the module
+      // asked for: `export * from` never forwards a default.
+      if (
+        depth === 0 &&
+        want.exportedName === 'default' &&
+        ESM_IMPORT_LANGUAGES.has(language) &&
+        hasEsmDefaultExport(filePath, exportIndex, context)
+      ) {
+        const esmDefault = esmDefaultExport(filePath, exportIndex, context);
+        if (esmDefault) return esmDefault;
+      }
+    }
 
-  // Look for explicit `export { want } from './other'` (with optional rename) — for
-  // `ns.member` through `import * as ns`, the member is the name wanted.
-  const targetName = want.isDefault ? 'default' : want.isNamespace && want.memberName ? want.memberName : want.exportedName;
-  for (const rex of reExports) {
-    if (rex.kind === 'named' && rex.exportedName === targetName) {
+    // 2. Re-export hit: the file forwards the symbol to another module.
+    const reExports = context.getReExports?.(filePath, language) ?? [];
+    if (reExports.length === 0) {
+      return language === 'haskell' ? uniqueHaskellCandidate() : members === 'no' ? undefined : exportedMember(exportIndex, want);
+    }
+    const reExportIndex = getReExportRouteIndex(reExports);
+
+    // Look for explicit `export { want } from './other'` (with optional rename).
+    const targetName = want.isDefault ? 'default' : want.isNamespace && want.memberName ? want.memberName : want.exportedName;
+    const namedRoutes = language === 'haskell'
+      ? getHaskellNamedRoutes(reExportIndex, targetName)
+      : reExportIndex.namedByExportedName.get(targetName) ?? [];
+    for (const entry of namedRoutes) {
+      const rex = 'route' in entry ? entry.route : entry;
+      const parentAlternatives = 'route' in entry ? entry.parents : undefined;
+      // Haskell PackageImports cannot forward into a same-named home module.
+      // External package contents are not indexed, so fail closed here.
+      if (language === 'haskell' && rex.packageQualifier !== undefined) continue;
+      if (language === 'haskell'
+        && want.haskellNamespace === 'value'
+        && rex.haskellTypeOnly === true) continue;
+      if (language === 'haskell'
+        && want.haskellNamespace === 'type'
+        && rex.haskellValueOnly === true) continue;
       const next = resolveImportPath(rex.source, filePath, language, context);
       if (!next) continue;
       // After rename: `export { foo as bar } from './x'` — to chase
       // `bar`, we look for `foo` in `./x`.
-      const chained = findExportedSymbol(
+      const haskellAllows = rex.haskellVerifyExportParent
+        ? (node: Node) => (!want.haskellAllows || want.haskellAllows(node))
+          && (parentAlternatives ?? [rex.parentExport!]).some((parent) =>
+            haskellExportParentMatches(filePath, parent, node, context, depth, traversal))
+        : want.haskellAllows;
+      const chained = findExportedSymbolWalk(
         next,
         {
           isDefault: rex.originalName === 'default',
           isNamespace: false,
           exportedName: rex.originalName,
           memberName: null,
+          ...(parentAlternatives && parentAlternatives.length > 1
+            ? { haskellParentAlternatives: parentAlternatives }
+            : rex.parentExport ? { haskellParent: rex.parentExport } : {}),
+          ...(want.haskellNamespace ? { haskellNamespace: want.haskellNamespace } : {}),
+          ...(haskellAllows ? { haskellAllows } : {}),
         },
         language,
         context,
         visited,
         depth + 1,
-        members
+        traversal,
+        members,
       );
-      if (chained) return chained;
+      if (traversal.exhausted) return undefined;
+      if (chained === HASKELL_EXPORT_AMBIGUOUS) {
+        return HASKELL_EXPORT_AMBIGUOUS;
+      } else if (chained) {
+        if (language === 'haskell') {
+          addHaskellCandidate(chained);
+          if (haskellAmbiguous) return HASKELL_EXPORT_AMBIGUOUS;
+          if (chained.id === haskellSingleton) return chained;
+        }
+        else return chained;
+      }
     }
-  }
 
-  // `z.core.util.fn` through `export * as core from './core'`: the member continues in that module.
-  if (want.isNamespace && want.memberName) {
-    const dot = want.memberName.indexOf('.');
-    const head = dot < 0 ? want.memberName : want.memberName.slice(0, dot);
-    const rex = dot < 0 ? undefined : reExports.find((r) => r.kind === 'namespace' && r.exportedName === head);
-    if (rex) {
-      const next = resolveImportPath(rex.source, filePath, language, context);
-      const rest = want.memberName.slice(dot + 1);
-      return next
-        ? findExportedSymbol(next, { ...want, exportedName: rest.split('.')[0]!, memberName: rest }, language, context, visited, depth + 1, members)
-        : undefined;
+    // `z.core.util.fn` through `export * as core from './core'`: the member continues in that module.
+    if (want.isNamespace && want.memberName) {
+      const dot = want.memberName.indexOf('.');
+      const head = dot < 0 ? want.memberName : want.memberName.slice(0, dot);
+      const rex = dot < 0 ? undefined : reExports.find((r) => r.kind === 'namespace' && r.exportedName === head);
+      if (rex) {
+        const next = resolveImportPath(rex.source, filePath, language, context);
+        const rest = want.memberName.slice(dot + 1);
+        return next
+          ? findExportedSymbolWalk(next, { ...want, exportedName: rest.split('.')[0]!, memberName: rest }, language, context, visited, depth + 1, traversal, members)
+          : undefined;
+      }
     }
-  }
 
-  // 3. Wildcard re-export: `export * from './other'` — try every
-  //    forwarding source. This is the barrel-of-barrels case. A source's own
-  //    export of the name answers before any source's member of an object,
-  //    whichever `export *` line comes first (#3233): the members are the
-  //    second pass, over the same sources afresh.
-  const wildcards = reExports.filter((rex) => rex.kind === 'wildcard');
-  const passes: MemberAnswers[] = members === 'after' && wildcards.length > 0 ? ['no', 'yes'] : [members];
-  const before = passes.length > 1 ? new Set(visited) : visited;
-  for (const [i, pass] of passes.entries()) {
-    const seen = i > 0 ? new Set(before) : visited;
-    for (const rex of wildcards) {
-      const next = resolveImportPath(rex.source, filePath, language, context);
-      if (!next) continue;
-      // Python's `from m import *` binds only `m.__all__`, else m's public names.
-      if (PYTHON_MODULE_FILE.test(next) && !want.isDefault && !pythonStarAllows(next, want.exportedName, context)) continue;
-      const chained = findExportedSymbol(next, want, language, context, seen, depth + 1, pass);
-      if (chained) return chained;
+    if (haskellMode) {
+      const wildcards = haskellWildcardLookup(exportIndex, reExportIndex.wildcards, want.exportedName, want.haskellNamespace);
+      for (let at = 0; at < reExportIndex.wildcards.length; at++) {
+        const hop = haskellWildcardHop(wildcards, at, filePath, context);
+        if (!hop) continue;
+        const rex = reExportIndex.wildcards[at]!;
+        const { next, visibility } = hop;
+        const restrictedParents = haskellRestrictedParents(visibility, want.exportedName, want.haskellNamespace);
+        const clearsParent = rex.haskellClearParent === true
+          && visibility.includedNames?.has(want.exportedName) === true;
+        const parentAlternativeSet = want.haskellParentAlternatives && restrictedParents.length > 0
+          ? new Set(want.haskellParentAlternatives)
+          : undefined;
+        let parentVariants = clearsParent
+          ? [undefined, ...restrictedParents]
+          : rex.haskellCollapsedParents
+            ? [want.haskellParent]
+          : restrictedParents.length > 0
+            ? restrictedParents.filter((parent) => parentAlternativeSet
+              ? parentAlternativeSet.has(parent)
+              : !want.haskellParent || parent === want.haskellParent)
+            : [want.haskellParent];
+        // Unrestricted and collapsed wildcards retain the same owner OR. Explicit
+        // selections intersect it above; a compact named route clears it exactly
+        // as an ordinary named hop does. Scalar-only paths keep their old behavior.
+        let inheritedParentAlternatives = !clearsParent
+          && (rex.haskellCollapsedParents || restrictedParents.length === 0)
+          ? want.haskellParentAlternatives
+          : undefined;
+        if (want.haskellParentAlternatives && !clearsParent && !rex.haskellCollapsedParents
+          && restrictedParents.length > 0 && parentVariants.length > 1) {
+          inheritedParentAlternatives = parentVariants as string[];
+          parentVariants = [undefined];
+        }
+        const restrictsHaskellNode = visibility.restrictsNode === true || rex.haskellVerifyExportParent || rex.haskellRequireUnqualified;
+        // An unrestricted wildcard is the identity predicate. Retain the inherited
+        // restrictions without growing a closure chain at every facade hop.
+        const haskellAllows = restrictsHaskellNode
+          ? (node: Node): boolean => (
+              (!want.haskellAllows || want.haskellAllows(node))
+              && haskellReExportAllows(rex, want.exportedName, node)
+              && haskellReExportIdentityAllows(filePath, rex, node, context, depth, traversal)
+            )
+          : want.haskellAllows;
+        for (const parent of parentVariants) {
+          const chained = findExportedSymbolWalk(
+            next,
+            {
+              isDefault: want.isDefault,
+              isNamespace: want.isNamespace,
+              exportedName: want.exportedName,
+              memberName: want.memberName,
+              haskellParent: parent || (clearsParent || rex.haskellCollapsedParents ? undefined : want.haskellParent),
+              haskellParentAlternatives: inheritedParentAlternatives,
+              haskellNamespace: want.haskellNamespace,
+              haskellAllows,
+              haskellNameVariants: exportedNames,
+            },
+            language,
+            context,
+            visited,
+            depth + 1,
+            traversal,
+          );
+          if (traversal.exhausted) return undefined;
+          if (chained === HASKELL_EXPORT_AMBIGUOUS) {
+            return HASKELL_EXPORT_AMBIGUOUS;
+          }
+          if (chained && (!restrictsHaskellNode || haskellReExportAllows(rex, want.exportedName, chained))) {
+            addHaskellCandidate(chained);
+            // Every candidate has passed the complete path predicate and parent
+            // namespace checks; later routes cannot make two targets unique.
+            if (haskellAmbiguous) return HASKELL_EXPORT_AMBIGUOUS;
+            if (chained.id === haskellSingleton) return chained;
+          }
+        }
+      }
+
+      return uniqueHaskellCandidate();
     }
-  }
+    // A wildcard source's own export precedes any source's object member,
+    // regardless of import order (#3233). Only the second pass accepts members.
+    const wildcards = reExportIndex.wildcards;
+    const passes: MemberAnswers[] = members === 'after' && wildcards.length > 0 ? ['no', 'yes'] : [members];
+    const before = passes.length > 1 ? new Set(visited) : visited;
+    for (const [i, pass] of passes.entries()) {
+      const seen = i > 0 ? new Set(before) : visited;
+      for (const rex of wildcards) {
+        const next = resolveImportPath(rex.source, filePath, language, context);
+        if (!next) continue;
+        // Python's `from m import *` binds only `m.__all__`, else m's public names.
+        if (PYTHON_MODULE_FILE.test(next) && !want.isDefault && !pythonStarAllows(next, want.exportedName, context)) continue;
+        const chained = findExportedSymbolWalk(next, want, language, context, seen, depth + 1, traversal, pass);
+        if (chained) return chained;
+      }
+    }
 
-  return members === 'no' ? undefined : exportedMember(exportIndex, want);
+    return members === 'no' ? undefined : exportedMember(exportIndex, want);
+  } finally {
+    if (haskellMode) visited.delete(filePath);
+  }
 }
 
 /**
@@ -4898,6 +7636,59 @@ function findExportedSymbolWalk(
 function exportedMember(idx: FileExportIndex, want: { isDefault: boolean; isNamespace: boolean; exportedName: string; memberName: string | null }): Node | undefined {
   const name = want.isDefault ? null : want.isNamespace ? want.memberName : want.exportedName;
   return name ? idx.members.get(name) : undefined;
+}
+
+/** Cheap name-only rejection before a recursive Haskell wildcard walk. */
+function haskellReExportCouldExposeName(
+  reExport: HaskellVisibilityRoute,
+  name: string,
+  namespace: 'type' | 'value' | undefined,
+  visibility = getHaskellVisibilityIndex(reExport),
+): boolean {
+  const namespaceMismatch = namespace === 'value'
+    ? visibility.typeOnlyNames?.has(name) === true
+    : namespace === 'type'
+      ? visibility.valueOnlyNames?.has(name) === true
+      : false;
+  if (visibility.excludedNames?.has(name) && !namespaceMismatch) return false;
+  if (!visibility.hasAllowList) return true;
+  return (visibility.includedNames?.has(name) === true && !namespaceMismatch)
+    // Parent-wide entries need the upstream node before they can be rejected.
+    || visibility.includedParents.length > 0
+    || (visibility.childParents.get(name)?.[namespace ?? 'any'].length ?? 0) > 0;
+}
+
+function haskellReExportAllows(
+  reExport: ImportMapping | WildcardReExport,
+  name: string,
+  node: Node,
+): boolean {
+  const ownedBy = (parent: string): boolean => haskellNodeOwnedBy(node, parent);
+  const typeOnlyValue = haskellValueNode(node)
+    && reExport.haskellTypeOnlyNames?.includes(name) === true;
+  const valueOnlyType = haskellTypeNode(node)
+    && reExport.haskellValueOnlyNames?.includes(name) === true;
+  if ('parentExport' in reExport
+    && reExport.parentExport
+    && !ownedBy(reExport.parentExport)) return false;
+  if (reExport.excludedNames?.includes(name) && !typeOnlyValue && !valueOnlyType) return false;
+  if (reExport.excludedParentExports?.some(ownedBy)) return false;
+  if (reExport.excludedParentChildren?.some((item) =>
+    item.child === name
+    && ownedBy(item.parent)
+    && haskellChildMatchesNode(item, node)
+  )) return false;
+  const hasAllowList = reExport.includedNames !== undefined
+    || reExport.includedParentExports !== undefined
+    || reExport.includedParentChildren !== undefined;
+  if (!hasAllowList) return true;
+  return (reExport.includedNames?.includes(name) === true && !typeOnlyValue && !valueOnlyType)
+    || reExport.includedParentExports?.some(ownedBy) === true
+    || reExport.includedParentChildren?.some((item) =>
+      item.child === name
+      && ownedBy(item.parent)
+      && haskellChildMatchesNode(item, node)
+    ) === true;
 }
 
 /** Node kinds that own static members reachable as `Container.member`. */

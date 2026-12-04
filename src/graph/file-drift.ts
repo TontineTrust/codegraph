@@ -8,8 +8,8 @@
  * the files table and the file on disk (no extraction, no MCP tools).
  */
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, statSync } from 'fs';
-import { indexedHashInput } from '../file-limits';
+import { existsSync, statSync } from 'fs';
+import { indexedHashInput, readBoundedSourceSync } from '../file-limits';
 import { lexicalPathWithinRoot, validatePathWithinRoot } from '../utils';
 
 /** What the check reads from an open index. */
@@ -49,7 +49,8 @@ export function fileDrift(index: DriftIndex, relPath: string, content?: string):
     if (st.size === rec.size && Math.floor(st.mtimeMs) === Math.floor(rec.modifiedAt)) return 'current';
     const absPath = validatePathWithinRoot(root, relPath);
     if (!absPath) return 'unknown';
-    const data = indexedHashInput(st.size, () => content ?? readFileSync(absPath, 'utf-8'));
+    const disk = content === undefined ? readBoundedSourceSync(absPath) : null;
+    const data = indexedHashInput(disk?.stats.size ?? st.size, () => content ?? disk!.bytes!.toString('utf8'));
     return createHash('sha256').update(data).digest('hex') === rec.contentHash ? 'current' : 'changed';
   } catch {
     return 'unknown';

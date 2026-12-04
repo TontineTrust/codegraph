@@ -125,6 +125,7 @@ export const LANGUAGES = [
   'vbnet',
   'erlang',
   'terraform',
+  'haskell',
   'unknown',
 ] as const;
 
@@ -273,6 +274,9 @@ export interface FileRecord {
   /** Number of nodes extracted */
   nodeCount: number;
 
+  /** Haskell module/import/export topology fingerprint for incremental sync */
+  haskellTopologyHash?: string;
+
   /** Any extraction errors */
   errors?: ExtractionError[];
 
@@ -391,12 +395,35 @@ export interface ExtractionError {
 }
 
 /**
- * Kinds an unresolved reference can carry. `function_ref` is internal-only —
- * a function name used as a VALUE (callback registration, #756). It never
- * becomes an edge kind: resolution maps it to a `references` edge targeting
- * function/method nodes only (see `matchFunctionRef`).
+ * Kinds an unresolved reference can carry. The two extra kinds are
+ * internal-only and never become edge kinds:
+ * - `function_ref` is a function name used as a VALUE (callback registration,
+ *   #756); resolution maps it to a `references` edge.
+ * - `haskell_effect_alias` is a whole-RHS Haskell value whose result type has
+ *   the structural shape of a computation. Resolution checks every required
+ *   type head's import/re-export origin before choosing `calls` or
+ *   `references`.
  */
-export type ReferenceKind = EdgeKind | 'function_ref';
+export type ReferenceKind = EdgeKind | 'function_ref' | 'haskell_effect_alias';
+
+/** Internal payload tag stored in `UnresolvedReference.candidates`. */
+export const HASKELL_EFFECT_ALIAS_HEAD_PREFIX = 'haskell-effect-head:';
+/** Constructor proof for a record-construction field label. */
+export const HASKELL_RECORD_CONSTRUCTOR_PREFIX = 'haskell-record-constructor:';
+/** Exact record labels declared by a constructor, independent of selector sharing. */
+export const HASKELL_RECORD_FIELDS_PREFIX = 'haskell-record-fields:';
+/** A record wildcard whose implicit binders may shadow this unqualified value. */
+export const HASKELL_WILDCARD_BINDING_PREFIX = 'haskell-wildcard-binding:';
+/** A receiver name and wildcard constructor whose fields may shadow its annotation. */
+export const HASKELL_WILDCARD_PROJECTION_PREFIX = 'haskell-wildcard-projection:';
+/** A wildcard whose fields may shadow the combinator executing this operand. */
+export const HASKELL_WILDCARD_COMBINATOR_PREFIX = 'haskell-wildcard-combinator:';
+/** A projection receiver is bound inside the annotated function's parameter scope. */
+export const HASKELL_SHADOWED_PROJECTION_RECEIVER = 'haskell-shadowed-projection-receiver';
+/** Combinator whose canonical origin must prove an inferred operand call. */
+export const HASKELL_COMBINATOR_PREFIX = 'haskell-combinator:';
+/** The same operand also appeared as a function value; replay both semantic edges. */
+export const HASKELL_COMBINATOR_VALUE_REFERENCE = 'haskell-combinator-value-reference';
 
 /**
  * A reference that couldn't be resolved during extraction

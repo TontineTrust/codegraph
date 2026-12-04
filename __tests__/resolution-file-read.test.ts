@@ -91,9 +91,9 @@ describe('resolution file reads', () => {
     it('reads a file past the content cache, byte for byte', () => {
       fs.writeFileSync(path.join(root, 'small.h'), 'int caf\u00e9;\n');
       expect(context.scanFile!('small.h')).toBe(Buffer.from('int caf\u00e9;\n').toString('latin1'));
-      const read = vi.spyOn(fs, 'readFileSync');
-      context.scanFile!('small.h');
-      expect(read).toHaveBeenCalledTimes(1);
+      const open = vi.spyOn(fs, 'openSync');
+      expect(context.scanFile!('small.h')).toBe(Buffer.from('int café;\n').toString('latin1'));
+      expect(open).toHaveBeenCalledTimes(1);
     });
 
     it('leaves an oversize header that names a template unread', () => {
@@ -145,6 +145,20 @@ describe('resolution file reads', () => {
       expect(edges.length).toBeGreaterThan(0);
       expect(read.mock.results.some((r) => typeof r.value === 'string' && r.value.length > MAX_SOURCE_FILE_SIZE_BYTES)).toBe(false);
     });
+  });
+
+  it('keeps source scans and byte searches inside the project', () => {
+    const sibling = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-sibling-'));
+    try {
+      const file = path.join(sibling, 'outside.h');
+      fs.writeFileSync(file, 'outside');
+      const relative = path.relative(root, file);
+      expect(context.readFile(relative)).toBeNull();
+      expect(context.scanFile!(relative)).toBeNull();
+      expect(context.fileContains!(relative, 'outside')).toBe(false);
+    } finally {
+      fs.rmSync(sibling, { recursive: true, force: true });
+    }
   });
 
   it('rejects directories before reading and caches missing files', () => {
