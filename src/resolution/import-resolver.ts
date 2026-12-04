@@ -385,6 +385,7 @@ interface FileExportIndex {
    * by exportedNodesByName instead of eagerly for every indexed file.
    */
   allByName?: Map<string, Node[]>;
+  haskellWildcardLookups?: WeakMap<WildcardReExport[], HaskellWildcardLookup>;
   defaultComponent: Node | undefined;
   defaultFnClass: Node | undefined;
   /**
@@ -7083,6 +7084,40 @@ type ExportedSymbolWant = {
   haskellNameVariants?: string[];
 };
 
+// Converging facades examine the same wildcard routes for the same spelling
+// many times. Keep the last spelling for the file's current list and fill only
+// the positions a walk examines. The weak key lets the re-export cache evict
+// its list. Each visit still spends its own budget and checks its own parents
+// and visibility predicates.
+interface HaskellWildcardLookup {
+  routes: WildcardReExport[];
+  name: string;
+  namespace: ExportedSymbolWant['haskellNamespace'];
+  hops: ({ next: string; visibility: HaskellVisibilityIndex } | null)[];
+}
+
+function haskellWildcardLookup(
+  file: FileExportIndex, routes: WildcardReExport[], name: string, namespace: ExportedSymbolWant['haskellNamespace'],
+): HaskellWildcardLookup {
+  const byRoutes = file.haskellWildcardLookups ??= new WeakMap();
+  const cached = byRoutes.get(routes);
+  if (cached && cached.name === name && cached.namespace === namespace) return cached;
+  const lookup = { routes, name, namespace, hops: [] };
+  byRoutes.set(routes, lookup);
+  return lookup;
+}
+
+function haskellWildcardHop(lookup: HaskellWildcardLookup, at: number, filePath: string, context: ResolutionContext) {
+  const cached = lookup.hops[at];
+  if (cached !== undefined) return cached;
+  const route = lookup.routes[at]!;
+  if (route.packageQualifier !== undefined) return lookup.hops[at] = null;
+  const visibility = getHaskellVisibilityIndex(route);
+  const next = haskellReExportCouldExposeName(route, lookup.name, lookup.namespace, visibility)
+    && resolveImportPath(route.source, filePath, 'haskell', context);
+  return lookup.hops[at] = next ? { next, visibility } : null;
+}
+
 function haskellAbsenceKey(filePath: string, name: string, namespace: ExportedSymbolWant['haskellNamespace'], traversal: ReExportTraversal): string | undefined {
   if (filePath.length + name.length + (namespace?.length ?? 0) + 2 > HASKELL_ABSENCE_MAX_KEY_LENGTH) return undefined;
   const byNamespace = traversal.haskellKeys ??= [];
@@ -7194,12 +7229,11 @@ function proveHaskellExportAbsent(
       // Those semantics are deliberately outside the negative oracle.
       if (rex.originalName === 'default' || !enqueue(next, rex.originalName, current.depth + 1)) return false;
     }
-    for (const rex of routes.wildcards) {
+    const wildcards = haskellWildcardLookup(index, routes.wildcards, current.name, want.haskellNamespace);
+    for (let at = 0; at < routes.wildcards.length; at++) {
       if (!spend()) return false;
-      if (rex.packageQualifier !== undefined
-        || !haskellReExportCouldExposeName(rex, current.name, want.haskellNamespace)) continue;
-      const next = resolveImportPath(rex.source, current.file, 'haskell', context);
-      if (next && !enqueue(next, current.name, current.depth + 1)) return false;
+      const hop = haskellWildcardHop(wildcards, at, current.file, context);
+      if (hop && !enqueue(hop.next, current.name, current.depth + 1)) return false;
     }
   }
   // Every discovered state and every cycle exit has now been examined.
@@ -7492,12 +7526,12 @@ function findExportedSymbolWalk(
     }
 
     if (haskellMode) {
-      for (const rex of reExportIndex.wildcards) {
-        if (rex.packageQualifier !== undefined) continue;
-        const visibility = getHaskellVisibilityIndex(rex);
-        if (!haskellReExportCouldExposeName(rex, want.exportedName, want.haskellNamespace, visibility)) continue;
-        const next = resolveImportPath(rex.source, filePath, language, context);
-        if (!next) continue;
+      const wildcards = haskellWildcardLookup(exportIndex, reExportIndex.wildcards, want.exportedName, want.haskellNamespace);
+      for (let at = 0; at < reExportIndex.wildcards.length; at++) {
+        const hop = haskellWildcardHop(wildcards, at, filePath, context);
+        if (!hop) continue;
+        const rex = reExportIndex.wildcards[at]!;
+        const { next, visibility } = hop;
         const restrictedParents = haskellRestrictedParents(visibility, want.exportedName, want.haskellNamespace);
         const clearsParent = rex.haskellClearParent === true
           && visibility.includedNames?.has(want.exportedName) === true;
