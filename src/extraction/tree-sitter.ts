@@ -28,7 +28,7 @@ import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './lang
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
-import { HASKELL_CONID_START_RE, haskellReferenceParts, normalizeReferenceText, annotateHaskellWildcardReferences } from './languages/haskell';
+import { HASKELL_CONID_START_RE, haskellReferenceParts, normalizeReferenceText, annotateHaskellWildcardReferences, inHaskellTypeApplication } from './languages/haskell';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
   dartMisparsedCtor, dartMisparsedCtorIn, dartMisparsedGenericCall, dartReceiverOf, dartTypeArgumentsType,
@@ -6069,9 +6069,7 @@ export class TreeSitterExtractor {
       // arguments (`parseAST @(ast GhcPs) value`). Nothing below `@(...)` is a
       // runtime callee or function value, even when a lower-case type family
       // makes it look exactly like term application.
-      for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent) {
-        if (ancestor.type === 'type_application') return;
-      }
+      if (inHaskellTypeApplication(node)) return;
       const sameSyntaxNode = (a: SyntaxNode | null, b: SyntaxNode): boolean =>
         !!a && a.startIndex === b.startIndex && a.endIndex === b.endIndex;
       const patternBinds = (name: string): boolean =>

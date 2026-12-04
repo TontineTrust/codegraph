@@ -19,6 +19,7 @@ interface HaskellExtractionState {
   moduleExports?: HaskellModuleExports | null;
   localTypeNames?: Set<string>;
   lexicalBindings: Map<string, Map<string, LexicalBinding[]>>;
+  patternBindingStarts: Map<number, Map<string, number>>;
   signatureIndexes: Map<string, Map<string, SyntaxNode[]>>;
   /** id → node index over the extraction's append-only nodes array. */
   nodeIndex: Map<string, ExtractedNode>;
@@ -37,6 +38,7 @@ function extractionState(owner: object): HaskellExtractionState {
     state = {
       declarationGroups: new Map(),
       lexicalBindings: new Map(),
+      patternBindingStarts: new Map(),
       signatureIndexes: new Map(),
       nodeIndex: new Map(),
     };
@@ -1105,12 +1107,27 @@ function patternContainsName(
   pattern: SyntaxNode | null,
   name: string,
   source: string,
-  beforeIndex: number | null = null,
+  beforeIndex: number,
+  stateOwner: object,
 ): boolean {
-  const canonicalName = lexicalBindingName(name);
-  return collectPatternBindings(pattern, source).some((binding) =>
-    lexicalBindingName(binding.name) === canonicalName
-      && (beforeIndex === null || binding.node.startIndex < beforeIndex));
+  if (!pattern) return false;
+  const patterns = extractionState(stateOwner).patternBindingStarts;
+  let starts = patterns.get(pattern.id);
+  if (!starts) {
+    starts = new Map();
+    for (const binding of collectPatternBindings(pattern, source)) {
+      // A view expression can only see binders to its left. Preserve the
+      // earliest occurrence even when the pattern walker visits it last.
+      const key = lexicalBindingName(binding.name);
+      const previous = starts.get(key);
+      if (previous === undefined || binding.node.startIndex < previous) {
+        starts.set(key, binding.node.startIndex);
+      }
+    }
+    patterns.set(pattern.id, starts);
+  }
+  const first = starts.get(lexicalBindingName(name));
+  return first !== undefined && first < beforeIndex;
 }
 
 function functionPatternRoots(node: SyntaxNode): SyntaxNode[] {
@@ -1224,6 +1241,35 @@ interface LexicalBindingScope {
   startIndex?: number;
 }
 
+// A parent lookup in web-tree-sitter descends from the root. References in the
+// same expression walk the same ancestors when checking bindings and patterns.
+// Node ids are unique within one tree, including across nested lexical scopes.
+const syntaxParents = new WeakMap<SyntaxNode['tree'], Map<number, SyntaxNode | null>>();
+const MAX_CACHED_PARENTS = 4096;
+
+function syntaxParent(node: SyntaxNode): SyntaxNode | null {
+  let parents = syntaxParents.get(node.tree);
+  if (!parents) {
+    parents = new Map();
+    syntaxParents.set(node.tree, parents);
+  }
+  const cached = parents.get(node.id);
+  if (cached !== undefined) return cached;
+  const parent = node.parent;
+  // Nearby references share ancestors. Move on with the walk instead of
+  // retaining wrappers for every declaration in a large module.
+  if (parents.size >= MAX_CACHED_PARENTS) parents.clear();
+  parents.set(node.id, parent);
+  return parent;
+}
+
+export function inHaskellTypeApplication(node: SyntaxNode): boolean {
+  for (let ancestor = syntaxParent(node); ancestor; ancestor = syntaxParent(ancestor)) {
+    if (ancestor.type === 'type_application') return true;
+  }
+  return false;
+}
+
 /** Nearest lexical binding, retaining the scope that proves its identity. */
 function lexicalBindingScope(
   name: string,
@@ -1233,10 +1279,11 @@ function lexicalBindingScope(
 ): LexicalBindingScope | null {
   if (!name || haskellReferenceParts(name).qualifier !== null) return null;
   let branch = node;
-  let ancestor = node.parent;
+  let ancestor = syntaxParent(node);
   while (ancestor) {
-    if (ancestor.type === 'function' || ancestor.type === 'lambda') {
-      const patternRoots = ancestor.type === 'function'
+    const type = ancestor.type;
+    if (type === 'function' || type === 'lambda') {
+      const patternRoots = type === 'function'
         ? functionPatternRoots(ancestor)
         : [getChildByField(ancestor, 'patterns')].filter(
             (candidate): candidate is SyntaxNode => candidate !== null,
@@ -1253,25 +1300,25 @@ function lexicalBindingScope(
       // callable used by the view expression; every binder is visible in the
       // ordinary RHS because all pattern positions precede it.
       if (patternRoots.some((pattern) =>
-        patternContainsName(pattern, name, source, node.startIndex))) {
+        patternContainsName(pattern, name, source, node.startIndex, stateOwner))) {
         return { scope: ancestor, materializedNode: false, parameter: true };
       }
     }
-    if (ancestor.type === 'bind') {
+    if (type === 'bind') {
       const whereBinds = getChildByField(ancestor, 'binds');
       if (whereBinds) {
         const binding = bindingAt(whereBinds, name, source, null, stateOwner);
         if (binding) return { scope: ancestor, materializedNode: binding.materializedNode };
       }
     }
-    if (ancestor.type === 'pattern_synonym') {
+    if (type === 'pattern_synonym') {
       const equation = ancestor.namedChildren.find((child) => child.type === 'equation');
       const synonym = equation ? getChildByField(equation, 'synonym') : null;
-      if (patternContainsName(synonym, name, source, node.startIndex)) {
+      if (patternContainsName(synonym, name, source, node.startIndex, stateOwner)) {
         return { scope: ancestor, materializedNode: false };
       }
     }
-    if (ancestor.type === 'alternative') {
+    if (type === 'alternative') {
       const pattern = getChildByField(ancestor, 'pattern');
       const whereBinds = getChildByField(ancestor, 'binds');
       if (whereBinds && !nodeContains(pattern, node)) {
@@ -1283,9 +1330,10 @@ function lexicalBindingScope(
         name,
         source,
         node.startIndex,
+        stateOwner,
       )) return { scope: ancestor, materializedNode: false };
     }
-    if (ancestor.type === 'let_in' || ancestor.type === 'let') {
+    if (type === 'let_in' || type === 'let') {
       const binds = getChildByField(ancestor, 'binds');
       if (binds) {
         // Haskell let bindings are recursive: every declaration is in scope in
@@ -1294,17 +1342,17 @@ function lexicalBindingScope(
         if (binding) return { scope: ancestor, materializedNode: binding.materializedNode };
       }
     }
-    if (ancestor.type === 'local_binds') {
+    if (type === 'local_binds') {
       const binding = bindingAt(ancestor, name, source, null, stateOwner);
       if (binding) return { scope: ancestor, materializedNode: binding.materializedNode };
     }
-    if (ancestor.type === 'rec') {
+    if (type === 'rec') {
       // RecursiveDo's explicit `rec` block brings every contained monadic
       // binder into scope throughout the block, even inside earlier RHSs.
       const binding = bindingAt(ancestor, name, source, null, stateOwner);
       if (binding) return { scope: ancestor, materializedNode: binding.materializedNode };
     }
-    if (ancestor.type === 'do') {
+    if (type === 'do') {
       const binding = bindingAt(
         ancestor,
         name,
@@ -1314,11 +1362,11 @@ function lexicalBindingScope(
       );
       if (binding) return { scope: ancestor, ...binding, sequential: !isRecursiveDo(ancestor) };
     }
-    if (ancestor.type === 'qualifiers') {
+    if (type === 'qualifiers') {
       const binding = bindingAt(ancestor, name, source, branch.startIndex, stateOwner);
       if (binding) return { scope: ancestor, ...binding, sequential: true };
     }
-    if (ancestor.type === 'list_comprehension') {
+    if (type === 'list_comprehension') {
       const output = getChildByField(ancestor, 'expression');
       const qualifiers = getChildByField(ancestor, 'qualifiers');
       if (output && qualifiers && nodeContains(output, node)) {
@@ -1326,11 +1374,11 @@ function lexicalBindingScope(
         if (binding) return { scope: ancestor, ...binding, sequential: true };
       }
     }
-    if (ancestor.type === 'guards') {
+    if (type === 'guards') {
       const binding = bindingAt(ancestor, name, source, branch.startIndex, stateOwner);
       if (binding) return { scope: ancestor, ...binding, sequential: true };
     }
-    if (ancestor.type === 'match') {
+    if (type === 'match') {
       const guards = getChildByField(ancestor, 'guards');
       const expression = getChildByField(ancestor, 'expression');
       if (guards && expression && nodeContains(expression, node)) {
@@ -1339,7 +1387,7 @@ function lexicalBindingScope(
       }
     }
     branch = ancestor;
-    ancestor = ancestor.parent;
+    ancestor = syntaxParent(ancestor);
   }
   return null;
 }
@@ -1445,7 +1493,7 @@ export function annotateHaskellWildcardReferences(
 }
 
 function isHaskellPatternPosition(node: SyntaxNode): boolean {
-  let ancestor = node.parent;
+  let ancestor = syntaxParent(node);
   while (ancestor) {
     // The expression inside a Template Haskell splice is evaluated at the
     // current stage even when the splice sits in a quoted pattern or instance
@@ -1466,7 +1514,7 @@ function isHaskellPatternPosition(node: SyntaxNode): boolean {
       const right = infix ? getChildByField(infix, 'right_operand') : null;
       if (nodeContains(left, node) || nodeContains(right, node)) return true;
     }
-    ancestor = ancestor.parent;
+    ancestor = syntaxParent(ancestor);
   }
   return false;
 }
@@ -1910,10 +1958,10 @@ function extractHaskellBareReference(
     })).filter((reference) => reference.name.length > 0);
   }
 
-  const inPattern = isHaskellPatternPosition(node);
   if (!['constructor', 'constructor_operator', 'qualified', 'prefix_id'].includes(node.type)) {
     return undefined;
   }
+  const inPattern = isHaskellPatternPosition(node);
   const parent = node.parent;
   if (!parent) return undefined;
   let sectionAncestor: SyntaxNode | null = parent;
