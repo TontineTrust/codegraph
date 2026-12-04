@@ -4917,6 +4917,13 @@ export class QueryBuilder {
     return rows.map(rowToUnresolvedReference);
   }
 
+  /** True when every pending reference in the bulk load belongs to this language. */
+  allPendingReferencesInLanguage(language: Language): boolean {
+    return this.db.prepare(
+      "SELECT 1 FROM unresolved_refs WHERE status = 'pending' AND language IS NOT ? LIMIT 1"
+    ).get(language) === undefined;
+  }
+
   getUnresolvedReferencesByLanguage(language: Language): UnresolvedReference[] {
     const rows = this.db.prepare(
       'SELECT * FROM unresolved_refs WHERE language = ?'

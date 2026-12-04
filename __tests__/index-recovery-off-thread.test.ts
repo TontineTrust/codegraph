@@ -116,6 +116,37 @@ function spyOnIndexDdl(): string[] {
 const SMALL = { nodes: 2000, refs: 20000, edges: 5000 };
 
 describe('recovering an interrupted bulk load off the event loop (#1887)', () => {
+  it.each(['haskell', 'typescript', 'mixed'])('uses the right target index during a %s bulk load', async (language) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-bulk-edge-'));
+    dirs.push(root);
+    // A file with no pending refs doesn't make the resolution batch mixed.
+    fs.writeFileSync(path.join(root, 'constants.ts'), 'export const limit = 3;\n');
+    if (language !== 'haskell') {
+      fs.writeFileSync(path.join(root, 'app.ts'), 'function twice(x: number) { return x + x; }\nexport const answer = twice(21);\n');
+    }
+    if (language !== 'typescript') {
+      fs.writeFileSync(path.join(root, 'Main.hs'), 'module Main where\nrun x = helper x where helper y = y\n');
+    }
+    const graph = CodeGraph.initSync(root);
+    const windows: boolean[] = [];
+    const begin = DatabaseConnection.prototype.beginBulkEdgeLoad;
+    vi.spyOn(DatabaseConnection.prototype, 'beginBulkEdgeLoad').mockImplementation(function (this: InstanceType<typeof DatabaseConnection>, ...args) {
+      begin.apply(this, args);
+      windows.push(presentWindowIndexes(getDatabasePath(root)).includes('idx_edges_target_kind'));
+    });
+    vi.stubEnv('CODEGRAPH_PARALLEL_RESOLVE_MIN', '1');
+    vi.stubEnv('CODEGRAPH_NO_PARALLEL_RESOLVE', '1');
+    try {
+      expect((await graph.indexAll()).errors).toEqual([]);
+      // The parse window only writes edges. The second window also resolves names.
+      expect(windows).toEqual([false, language === 'haskell']);
+      expect(presentWindowIndexes(getDatabasePath(root))).toEqual(WINDOW_INDEXES);
+    } finally {
+      vi.unstubAllEnvs();
+      graph.close();
+    }
+  });
+
   it('leaves a deferred rebuild to a worker that restores every index', async () => {
     const { dbPath } = interruptedProject(SMALL);
     expect(presentWindowIndexes(dbPath)).toEqual([]);

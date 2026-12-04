@@ -2428,13 +2428,13 @@ export class CodeGraph {
       dbPath: this.db.getPath(),
       shareFrameworks: frameworksCurrent,
       beforePool,
-      // Bulk-edge-load hooks: on big runs the resolver drops the non-unique
-      // edge indexes for the batch loop and recreates them before synthesis
-      // (which reads kind-keyed). Concurrent readers (a daemon serving this
-      // project mid-index) stay CORRECT during the window — target/kind reads
-      // just degrade to scans until the recreate.
+      // Drop secondary edge indexes during big runs and restore them before
+      // synthesis. A Haskell-only batch looks up lexical parents by target.
+      // Keep that index for its reads without taxing writes in a mixed batch.
       bulkEdgeLoad: {
-        begin: () => this.db.beginBulkEdgeLoad(),
+        begin: () => this.db.beginBulkEdgeLoad({
+          keepTargetIndex: this.queries.allPendingReferencesInLanguage('haskell'),
+        }),
         end: () => this.db.endBulkEdgeLoad({ deferSynthesisSite: true }),
         deferred: () => this.db.createSynthesisSiteIndex(),
       },
