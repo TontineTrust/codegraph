@@ -37,7 +37,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -153,7 +153,7 @@ struct Extra {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -174,14 +174,10 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(scala) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
-    if tree.root_node().has_error() {
-        // Includes scala-3 PHANTOMS (flag-true, zero ERROR nodes) — the flag
-        // is the policy, never node-scanning.
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    // Defers a tree with an error (policy `Defer`, crate::tree) on the flag,
+    // which includes scala-3 PHANTOMS (flag-true, zero ERROR nodes): the flag
+    // is the test, never node-scanning.
+    let tree = crate::tree::parse(&mut parser, source, "scala")?;
 
     let mut w = Walker {
         src: source,
@@ -1040,26 +1036,16 @@ impl<'t> Walker<'t> {
         }
         // Scan 2: preceding siblings (TS class style — inert for scala where
         // annotations are children, ported for fidelity).
-        if let Some(parent) = decl.parent() {
-            let decl_start = decl.start_byte();
-            let mut decl_idx: Option<usize> = None;
-            for i in 0..parent.named_child_count() {
-                if let Some(sib) = parent.named_child(i) {
-                    if sib.start_byte() == decl_start {
-                        decl_idx = Some(i);
-                        break;
-                    }
-                }
+        // Walked back from the declaration itself. Finding its place first, by counting the
+        // parent's children from the start, cost each declaration as much as it has
+        // siblings before it: a file of twenty thousand took minutes.
+        let mut sibling = decl.prev_named_sibling();
+        while let Some(sib) = sibling {
+            if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
+                break;
             }
-            if let Some(di) = decl_idx {
-                for j in (0..di).rev() {
-                    let Some(sib) = parent.named_child(j) else { continue };
-                    if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
-                        break;
-                    }
-                    self.consider_decorator(sib, decorated_row);
-                }
-            }
+            self.consider_decorator(sib, decorated_row);
+            sibling = sib.prev_named_sibling();
         }
     }
 
@@ -1416,10 +1402,8 @@ impl<'t> Walker<'t> {
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -1476,10 +1460,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }

@@ -23,6 +23,7 @@
 
 import { parentPort, workerData } from 'worker_threads';
 import type { ToolResult } from './tools';
+import { collectBeforeExit } from '../worker-teardown';
 
 interface WorkerInit {
   root: string | null;
@@ -33,6 +34,27 @@ interface CallMessage {
   id: number;
   toolName: string;
   args: Record<string, unknown>;
+}
+
+/** The pool retiring this idle worker: close everything and exit. */
+interface CloseMessage {
+  type: 'close';
+}
+
+/** The pool keeping this idle worker: give back what it can, and say what is left. */
+interface TrimMessage {
+  type: 'trim';
+}
+
+/**
+ * The pool letting a `projectPath` project go (the main thread released it, or
+ * `codegraph index` is rebuilding it): close this worker's connection to it,
+ * then say so.
+ */
+interface ReleaseMessage {
+  type: 'release';
+  id: number;
+  root: string;
 }
 
 // Mirror the engine's lazy-require of the heavy CodeGraph + tools chain. This
@@ -50,11 +72,29 @@ if (parentPort) {
   // opened lazily on first cross-project (projectPath) call by the ToolHandler's
   // own per-handler cache. openSync does not start a watcher — workers are pure
   // readers; the single watcher/writer stays on the daemon's main thread.
+  //
+  // Read-only, both of them (#3286). A writable open migrates the schema,
+  // rebuilds the search table and the indexes an interrupted bulk load left
+  // out, and truncates an oversized WAL: the writer's work, which a concurrent
+  // reader must leave to it (#1963). The main thread is that writer. It opens
+  // every project before it sends a call here, the default one and each
+  // `projectPath`, so by now the repairs are done, or under way on the thread
+  // that owns them. A worker that started in the middle of the writer's bulk
+  // load used to find the search triggers gone and "repair" them itself.
+  const openToRead = (projectRoot: string): import('../index').default =>
+    loadCodeGraph().openSync(projectRoot, { readOnly: true });
+  let cg: import('../index').default | null = null;
   let handler: InstanceType<typeof import('./tools').ToolHandler> | null = null;
   let initError: string | null = null;
   try {
-    const cg = root ? loadCodeGraph().openSync(root) : null;
+    cg = root ? openToRead(root) : null;
     handler = new (loadToolHandler())(cg);
+    handler.setProjectLifecycle({
+      open: (projectRoot) => openToRead(projectRoot),
+      // No watcher and no catch-up here: the main thread ran both before the call.
+      activate: async () => {},
+      release: (project) => { project.close(); },
+    });
   } catch (err) {
     initError = err instanceof Error ? err.message : String(err);
   }
@@ -63,7 +103,33 @@ if (parentPort) {
   // against its crash budget (→ fall back to in-process) without hanging.
   port.postMessage({ type: 'ready', ok: initError === null, error: initError });
 
-  port.on('message', (msg: CallMessage) => {
+  port.on('message', (msg: CallMessage | CloseMessage | TrimMessage | ReleaseMessage) => {
+    if (msg?.type === 'release') {
+      const done = (): void => { port.postMessage({ type: 'released', id: msg.id }); };
+      if (!handler) done();
+      else void handler.releaseProject(msg.root).then(done, done);
+      return;
+    }
+    if (msg?.type === 'close') {
+      try {
+        void handler?.closeAll(); // projects opened through projectPath
+      } catch { /* already closed */ }
+      try {
+        cg?.close();
+      } catch { /* already closed */ }
+      // No GC marking in flight when the thread ends (worker-teardown.ts).
+      collectBeforeExit();
+      process.exit(0);
+    }
+    if (msg?.type === 'trim') {
+      try {
+        handler?.releaseIdleMemory();
+      } catch { /* a worker that can't let go still serves */ }
+      // This thread's own heap and buffers: `rss` is the whole process's.
+      const { heapUsed, external } = process.memoryUsage();
+      port.postMessage({ type: 'trimmed', heldBytes: heapUsed + external });
+      return;
+    }
     if (!msg || msg.type !== 'call') return;
     void serve(msg);
   });

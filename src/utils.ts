@@ -33,6 +33,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { threadId } from 'worker_threads';
+import { readRegularFileSync } from './file-limits';
 
 // ============================================================
 // SECURITY UTILITIES
@@ -167,18 +168,29 @@ export function isMissingPathError(err: unknown): boolean {
  * serves them to an agent, so this does not widen the #527 leak surface. The
  * content-serving sinks must never pass this flag.
  *
+ * `readOnly` is for a caller that will only ever read what the path names, and
+ * changes one thing: a missing path comes straight back instead of being judged
+ * by its ancestors. That walk is for a caller about to create the path, which
+ * would follow a link out of the root on the way; a read of a missing path finds
+ * nothing wherever it leads, and the walk costs a `realpathSync` per missing
+ * folder. A path that exists is judged in full either way. Anything that may
+ * write must leave this off.
+ *
  * @param projectRoot - The project root directory
  * @param filePath - The (relative or absolute) file path to validate
  * @param options.allowSymlinkEscape - Follow in-root symlinks out of the root
  *   (indexing read path only); defaults to the strict, leak-safe behavior.
+ * @param options.readOnly - The caller only reads the path, so a missing one
+ *   needs no walk; defaults to the check a write needs.
  * @returns The resolved absolute path (realpath when it exists), or null if it
  *   escapes the root. A path that does not exist yet is judged by its nearest
- *   existing ancestor, and every path under a root that does not exist is null.
+ *   existing ancestor unless `readOnly` or `allowSymlinkEscape` is set, and every
+ *   path under a root that does not exist is null.
  */
 export function validatePathWithinRoot(
   projectRoot: string,
   filePath: string,
-  options?: { allowSymlinkEscape?: boolean }
+  options?: { allowSymlinkEscape?: boolean; readOnly?: boolean }
 ): string | null {
   // 1. Lexical containment — cheap, catches `../` traversal. Applies even on
   //    the indexing read path: a crafted `../` escape is still rejected.
@@ -207,22 +219,23 @@ export function validatePathWithinRoot(
     }
     return isWithinDir(realResolved, realRoot) ? realResolved : null;
   } catch (err) {
-    // A missing leaf may still sit below an EXISTING symlink. Resolve the
-    // nearest existing ancestor before allowing a write path: otherwise
-    // `project/.codegraph/ui -> /outside` plus a missing `trails/` directory
-    // passes the lexical check and mkdir follows the symlink out of the root.
     // A path under a file (ENOTDIR on POSIX) is a missing leaf too.
     if (!isMissingPathError(err)) return null;
   }
 
+  // Nothing to read, and with the root in place the indexing read path takes
+  // whatever ancestor a walk would find, so neither needs one.
+  if (options?.readOnly || options?.allowSymlinkEscape) return resolved;
+
+  // A missing leaf may still sit below an EXISTING symlink. Resolve the
+  // nearest existing ancestor before allowing a write path: otherwise
+  // `project/.codegraph/ui -> /outside` plus a missing `trails/` directory
+  // passes the lexical check and mkdir follows the symlink out of the root.
   let ancestor = path.dirname(resolved);
   while (isWithinDir(ancestor, normalizedRoot)) {
     try {
       const realAncestor = fs.realpathSync(ancestor);
-      if (options?.allowSymlinkEscape || isWithinDir(realAncestor, realRoot)) {
-        return resolved;
-      }
-      return null;
+      return isWithinDir(realAncestor, realRoot) ? resolved : null;
     } catch (err) {
       if (!isMissingPathError(err)) return null;
       const parent = path.dirname(ancestor);
@@ -403,6 +416,30 @@ export function safeJsonParse<T>(value: string, fallback: T): T {
  * Clamp a numeric value to a range.
  * Used to enforce sane limits on MCP tool inputs.
  */
+/**
+ * `target.push(...items)`, for a list of any length. Spread into a call's
+ * arguments, a list of some hundred thousand overflows the stack ("Maximum
+ * call stack size exceeded"): the imports, references or symbols of one
+ * source file of a few megabytes are that many.
+ */
+export function pushAll<T>(target: T[], items: readonly T[]): void {
+  for (let i = 0; i < items.length; i++) target.push(items[i]!);
+}
+
+/** `Math.max(...values)` for a list of any length (see pushAll); -Infinity for none. */
+export function maxOf(values: readonly number[]): number {
+  let most = -Infinity;
+  for (const value of values) most = Math.max(most, value);
+  return most;
+}
+
+/** `Math.min(...values)` for a list of any length (see pushAll); Infinity for none. */
+export function minOf(values: readonly number[]): number {
+  let least = Infinity;
+  for (const value of values) least = Math.min(least, value);
+  return least;
+}
+
 export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
@@ -415,6 +452,8 @@ export function normalizePath(filePath: string): string {
   return filePath.replace(/\\/g, '/');
 }
 
+const REGEXP_SYNTAX = /[.*+?^${}()|[\]\\]/;
+
 /**
  * Escape `text` to match itself literally inside a regular expression.
  * Symbol names are not always plain words: C++'s `operator++` and
@@ -423,7 +462,8 @@ export function normalizePath(filePath: string): string {
  * is read as pattern syntax and may not compile at all.
  */
 export function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Most text here is an identifier, with nothing to escape.
+  return REGEXP_SYNTAX.test(text) ? text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : text;
 }
 
 /**
@@ -551,9 +591,10 @@ export class FileLock {
   private readHolder(): LockHolder {
     let content: string;
     try {
-      content = fs.readFileSync(this.lockPath, 'utf-8').trim();
+      content = readRegularFileSync(this.lockPath, 'utf-8').trim();
     } catch (err) {
-      // Unreadable is not proof the holder is gone: leave it to `codegraph unlock`.
+      // Unreadable (or no regular file: a FIFO would park the read) is not proof
+      // the holder is gone: leave it to `codegraph unlock`.
       return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'free' } : { state: 'held' };
     }
     if (content === '') {
@@ -578,7 +619,7 @@ export class FileLock {
     if (!this.held) return;
     try {
       // Only remove if we still own it (check PID)
-      const content = fs.readFileSync(this.lockPath, 'utf-8').trim();
+      const content = readRegularFileSync(this.lockPath, 'utf-8').trim();
       if (parseInt(content, 10) === process.pid) {
         fs.unlinkSync(this.lockPath);
       }

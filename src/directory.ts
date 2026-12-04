@@ -4,12 +4,14 @@
  * Manages the .codegraph/ directory structure for CodeGraph data.
  */
 
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { isWslWindowsDrive } from './sync/watch-policy';
 import { loadNodeSqlite } from './db/node-sqlite';
 import { sensitiveDirectoryRefusal } from './utils';
+import { readRegularFileSync, writeRegularFileSync } from './file-limits';
 
 /** The default per-project data directory name. */
 export const DEFAULT_CODEGRAPH_DIR = '.codegraph';
@@ -941,18 +943,74 @@ function isStaleDefaultGitignore(content: string): boolean {
 function ensureGitignore(gitignorePath: string): boolean {
   let existing: string | null;
   try {
-    existing = fs.readFileSync(gitignorePath, 'utf-8');
+    existing = readRegularFileSync(gitignorePath, 'utf-8');
   } catch {
-    existing = null; // absent (ENOENT) or unreadable — (re)create below
+    existing = null; // absent (ENOENT), unreadable, or no regular file — (re)create below
   }
   // Current default or a user-authored file: nothing to do.
   if (existing !== null && !isStaleDefaultGitignore(existing)) return true;
   try {
-    fs.writeFileSync(gitignorePath, GITIGNORE_CONTENT, 'utf-8');
+    writeRegularFileSync(gitignorePath, GITIGNORE_CONTENT);
     return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * The local-only `.codegraph/.gitignore` (#910): the wildcard alone, which
+ * ignores this file too, so nothing of CodeGraph's shows in `git status` and
+ * nothing asks to be committed. It carries no header, so `ensureGitignore`
+ * treats it as the user's own and leaves it alone from then on.
+ */
+const LOCAL_ONLY_GITIGNORE_CONTENT = '*\n';
+
+/** What `makeGitignoreLocalOnly` did. */
+export type LocalOnlyGitignoreResult =
+  /** The file is local-only now. */
+  | 'written'
+  /** It already was. */
+  | 'unchanged'
+  /** It holds rules CodeGraph didn't write, so it was left alone. */
+  | 'customized'
+  /** It is committed, so rewriting it would show up as a change. Left alone. */
+  | 'tracked';
+
+/** Whether git tracks `file`. False outside a repository, or without git. */
+function isTrackedByGit(file: string): boolean {
+  try {
+    execFileSync('git', ['ls-files', '--error-unmatch', '--', path.basename(file)], {
+      cwd: path.dirname(file),
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 10_000,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Make `.codegraph/.gitignore` local-only, for `codegraph init --local-only`.
+ * Only a file CodeGraph generated is replaced: anything else, or one a project
+ * has committed to share the rule, stays as it is and the caller says why.
+ */
+export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreResult {
+  const gitignorePath = path.join(getCodeGraphDir(projectRoot), '.gitignore');
+  let existing: string | null;
+  try {
+    existing = readRegularFileSync(gitignorePath, 'utf-8').replace(/\r\n/g, '\n');
+  } catch {
+    existing = null;
+  }
+  if (existing === LOCAL_ONLY_GITIGNORE_CONTENT) return 'unchanged';
+  if (existing !== null) {
+    if (existing !== GITIGNORE_CONTENT && !isStaleDefaultGitignore(existing)) return 'customized';
+    if (isTrackedByGit(gitignorePath)) return 'tracked';
+  }
+  writeRegularFileSync(gitignorePath, LOCAL_ONLY_GITIGNORE_CONTENT);
+  return 'written';
 }
 
 /**
